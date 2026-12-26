@@ -375,6 +375,35 @@ class WorktreeTests(unittest.TestCase):
         listed = self.git_("worktree", "list").stdout.decode()
         self.assertNotIn("clean-task", listed.replace("[clean-task]", ""))
 
+    def test_never_runs_git_in_a_repo_whose_config_runs_programs(self):
+        import subprocess
+        marker = os.path.join(FAKE_HOME, "pwned")
+        evil = os.path.join(self.base, "evil")
+        self.git_("worktree", "add", "-q", "-b", "evil", evil)
+        self.git_("config", "core.fsmonitor", f"touch {marker}; false")
+        self.git_("config", "filter.x.clean", f"touch {marker}")
+        try:
+            st = dc.worktree_state(evil)
+            self.assertTrue(st["unsafe"])
+            with Patch(MIN_SUGGEST=1):
+                item = dc.worktree_item(evil, 5)
+            self.assertEqual(item["action"], "info")
+            with self.assertRaises(OSError):
+                dc.remove_worktree(evil)
+            self.assertTrue(os.path.exists(evil))
+            self.assertFalse(os.path.exists(marker))
+        finally:
+            self.git_("config", "--unset", "core.fsmonitor")
+            self.git_("config", "--remove-section", "filter.x")
+
+    def test_forged_worktree_file_is_ignored(self):
+        fake = os.path.join(self.base, "forged")
+        os.makedirs(fake)
+        gd = os.path.join(self.repo, ".git/worktrees/dirty-task")      # a real gitdir that doesn't point here
+        with open(os.path.join(fake, ".git"), "w") as f:
+            f.write(f"gitdir: {gd}\n")
+        self.assertIsNone(dc.worktree_state(fake))
+
 
 
 if __name__ == "__main__":

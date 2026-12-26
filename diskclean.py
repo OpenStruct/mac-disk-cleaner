@@ -622,12 +622,38 @@ def worktree_gitdir(path):
     return gd if os.path.basename(os.path.dirname(gd)) == "worktrees" else None
 
 
+# A scanned repository is untrusted: its config could make git run programs (fsmonitor, hooks,
+# filter drivers). These overrides apply to every git call; repos that define filters are refused.
+SAFE_GIT = ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.untrackedCache=false",
+            "-c", "protocol.allow=never", "-c", "submodule.recurse=false"]
+
+
 def git(args, timeout=60):
+    env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": HOME, "GIT_TERMINAL_PROMPT": "0",
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0"}
     try:
-        r = subprocess.run(["git"] + args, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(SAFE_GIT + args, capture_output=True, text=True, timeout=timeout, env=env)
     except (OSError, subprocess.SubprocessError) as e:
         return 1, "", str(e)
     return r.returncode, r.stdout, r.stderr
+
+
+def repo_config_unsafe(common, gd):
+    """True if the repository's own config defines anything that makes git run a program.
+
+    Only reads the config files (git config --file never executes anything)."""
+    for cfg in (os.path.join(common, "config"), os.path.join(gd, "config.worktree")):
+        if not os.path.exists(cfg):
+            continue
+        code, out, _ = git(["config", "--file", cfg, "--no-includes", "--name-only", "--list"])
+        if code != 0:
+            return True
+        for name in out.lower().splitlines():
+            if name.startswith(("filter.", "include.", "includeif.", "diff.", "merge.")) or name in (
+                    "core.fsmonitor", "core.hookspath", "core.sshcommand", "core.askpass", "core.editor",
+                    "core.pager", "gpg.program", "credential.helper") or name.startswith("credential."):
+                return True
+    return False
 
 
 def worktree_state(path):
@@ -637,11 +663,26 @@ def worktree_state(path):
         return None
     if not os.path.isdir(gd):
         return {"stale": True}
-    common = os.path.dirname(os.path.dirname(gd))          # <repo>/.git
+    # A genuine linked worktree is known to its repository: <gitdir>/gitdir points back here.
+    try:
+        with open(os.path.join(gd, "gitdir")) as f:
+            back = os.path.normpath(f.read(4096).strip())
+    except (OSError, UnicodeDecodeError):
+        return None
+    if os.path.realpath(back) != os.path.realpath(os.path.join(path, ".git")):
+        return None
+    try:
+        with open(os.path.join(gd, "commondir")) as f:
+            common = os.path.normpath(os.path.join(gd, f.read(4096).strip()))
+    except (OSError, UnicodeDecodeError):
+        common = os.path.dirname(os.path.dirname(gd))      # <repo>/.git
+    if repo_config_unsafe(common, gd):
+        return {"stale": False, "unsafe": True, "common": common, "repo": os.path.dirname(common),
+                "branch": "?", "changes": None, "locked": False, "last": None}
     code, branch, _ = git(["-C", path, "rev-parse", "--abbrev-ref", "HEAD"])
-    code2, status, err = git(["-C", path, "status", "--porcelain"], 120)
+    code2, status, err = git(["-C", path, "status", "--porcelain", "--ignore-submodules=all"], 120)
     _, last, _ = git(["-C", path, "log", "-1", "--format=%ct"])
-    return {"stale": False, "common": common, "repo": os.path.dirname(common) if os.path.basename(common) == ".git" else common,
+    return {"stale": False, "unsafe": False, "common": common, "repo": os.path.dirname(common) if os.path.basename(common) == ".git" else common,
             "branch": branch.strip() if code == 0 else "?", "changes": len(status.splitlines()) if code2 == 0 else None,
             "locked": os.path.exists(os.path.join(gd, "locked")), "last": int(last.strip()) if last.strip().isdigit() else None}
 
@@ -651,6 +692,12 @@ def remove_worktree(path):
     st = worktree_state(path)
     if not st or st["stale"]:
         raise OSError("not a git worktree any more")
+    if st.get("unsafe"):
+        raise OSError("this repository's git config runs programs, so the cleaner won't run git in it")
+    if st["changes"] is None:
+        raise OSError("couldn't check this worktree for uncommitted changes")
+    if st["changes"]:
+        raise OSError("this worktree has uncommitted changes")
     if st["locked"]:
         raise OSError("this worktree is locked; unlock it with `git worktree unlock` first")
     code, _, err = git(["--git-dir", st["common"], "worktree", "remove", path], 600)
@@ -672,9 +719,16 @@ def worktree_item(path, size):
     repo = os.path.basename(st["repo"])
     when = f", last commit {ago(st['last'])}" if st["last"] else ""
     detail = f"Branch {st['branch']} of {repo}{when}."
+    if st.get("unsafe"):
+        return dict(title=f"Worktree: {name}", safety="caution", action="info", detail=f"Worktree of {repo}.",
+                    why="Its repository's git config can run programs (filters, hooks or similar), so the cleaner "
+                        "doesn't run git here. Check it yourself and remove it with `git worktree remove`.")
     if st["locked"]:
         return dict(title=f"Worktree: {name}", safety="caution", action="info", detail=detail + " Locked.",
                     why="Locked with `git worktree lock`, usually because a tool is still using it. Unlock it first.")
+    if st["changes"] is None:
+        return dict(title=f"Worktree: {name}", safety="caution", action="info", detail=detail,
+                    why="Couldn't check it for uncommitted changes, so it isn't offered for removal.")
     if st["changes"]:
         n = st["changes"]
         return dict(title=f"Worktree: {name}", safety="caution", action="info",

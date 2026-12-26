@@ -12,7 +12,7 @@
 - **Clear from What changed.** Folders that grew can be moved to the Trash or deleted right from the What changed tab.
 - **What changed.** Each scan is compared with the previous scan of the same folder, showing the folders that grew or shrank most. Sizes are kept in `~/Library/Application Support/Mac Disk Cleaner/history.json`; `--no-history` turns this off.
 - New options: `--port 0` picks a free port, `--no-history`.
-- Security: the page (which carries the API token) now only loads with the per-run key in its URL, so other programs on the Mac can't read the token and act with the cleaner's disk access. The command line prints and opens that link; the app passes its key over a private pipe and runs Python in isolated mode with a minimal environment.
+- Security: the page (which carries the API token) now only loads with the per-run key in its URL, so other programs on the Mac can't read the token and act with the cleaner's disk access. The command line prints and opens that link; the app passes its key over a private pipe and runs Python in isolated mode with a minimal environment. Git runs with hooks and fsmonitor turned off, and repositories whose config defines filters or other programs are listed but never touched.
 
 ## 1.0.0 — 2026-10-18
 
