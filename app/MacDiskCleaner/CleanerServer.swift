@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 /// Runs the bundled diskclean.py with the Mac's own python3 on a free local port.
 ///
@@ -11,6 +12,14 @@ final class CleanerServer {
     }
 
     private let process = Process()
+    /// Secret for this run: unlocks the page and the cleaner's API. Sent over stdin, never argv or env.
+    let key: String = {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        return Data(bytes).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }()
     private let stdin = Pipe()
     private let lock = NSLock()
     private var output = ""
@@ -25,11 +34,16 @@ final class CleanerServer {
             return
         }
         process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        process.arguments = ["-B", folder.appendingPathComponent("diskclean.py").path, "--app", "--port", "0", "--no-scan"]
+        // -I: isolated mode, so PYTHONPATH, PYTHONSTARTUP, user site-packages and the current folder can't
+        // inject code into a process that may hold this app's Full Disk Access. -B: no .pyc in the bundle.
+        // -u: unbuffered, so the READY line arrives at once.
+        process.arguments = ["-I", "-B", "-u", folder.appendingPathComponent("diskclean.py").path,
+                             "--app", "--port", "0", "--no-scan"]
         process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
-        var env = ProcessInfo.processInfo.environment
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        env["PYTHONUNBUFFERED"] = "1"
+        // A fixed, minimal environment instead of whatever launched the app.
+        let inherited = ProcessInfo.processInfo.environment
+        var env = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8"]
+        for name in ["HOME", "USER", "LOGNAME", "TMPDIR"] { env[name] = inherited[name] }
         process.environment = env
 
         let out = Pipe(), err = Pipe()
@@ -56,8 +70,10 @@ final class CleanerServer {
             let text = self.output
             self.lock.unlock()
             if let line = text.split(separator: "\n").first(where: { $0.hasPrefix("MDC_READY ") }),
-               let url = URL(string: String(line.dropFirst("MDC_READY ".count))) {
-                answer(.success(url))
+               var parts = URLComponents(string: String(line.dropFirst("MDC_READY ".count))),
+               parts.host == "127.0.0.1" {
+                parts.queryItems = [URLQueryItem(name: "k", value: self.key)]
+                if let url = parts.url { answer(.success(url)) }
             }
         }
         err.fileHandleForReading.readabilityHandler = { [weak self] handle in
@@ -80,6 +96,7 @@ final class CleanerServer {
 
         do {
             try process.run()
+            stdin.fileHandleForWriting.write(Data((key + "\n").utf8))
         } catch {
             answer(.failure(StartError(message: "Couldn't run /usr/bin/python3: \(error.localizedDescription)")))
             return

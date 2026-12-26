@@ -95,11 +95,13 @@ jobs:
           cmp index.html "$APP/Contents/Resources/cleaner/index.html"
           test -f "$APP/Contents/Resources/cleaner/static/MonaSans.woff2"
           # The bundled cleaner starts in app mode and serves the UI.
-          /usr/bin/python3 -B "$APP/Contents/Resources/cleaner/diskclean.py" --app --port 0 --no-scan --no-history \
-            < <(sleep 30) > ready.txt &
+          KEY=$(openssl rand -hex 24)
+          /usr/bin/python3 -I -B -u "$APP/Contents/Resources/cleaner/diskclean.py" --app --port 0 --no-scan --no-history \
+            < <(echo "$KEY"; sleep 30) > ready.txt &
           for i in $(seq 1 20); do grep -q MDC_READY ready.txt && break; sleep 0.5; done
           url=$(awk '/MDC_READY/ {print $2}' ready.txt)
-          curl -fsS "$url" | grep -q "const APP = true"
+          test "$(curl -s -o /dev/null -w '%{http_code}' "$url")" = "403"
+          curl -fsS "${url}?k=$KEY" | grep -q "const APP = true"
 
       - name: Sign for distribution
         if: env.SIGNED == '1'

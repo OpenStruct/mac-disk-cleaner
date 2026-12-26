@@ -262,8 +262,9 @@
       <div class="find"><h3>Hidden System Data</h3><p>Time Machine local snapshots, old iPhone and iPad backups, leftover macOS installers and device updates: the space macOS files under “System Data”.</p><span class="tag check">new · check first</span></div>
       <div class="find"><h3>Apps you don't use</h3><p>Apps you haven't opened in three months, with their size and when you last used them. Moved to the Trash, never deleted outright.</p><span class="tag check">new · check first</span></div>
       <div class="find"><h3>Leftovers &amp; old downloads</h3><p>Data left behind by apps you already deleted, plus installers and big files sitting in Downloads for months.</p><span class="tag check">new · check first</span></div>
+      <div class="find"><h3>Git worktrees</h3><p>Every extra checkout you or a coding agent made, with its branch and any uncommitted work. Clean ones are removed with <code>git worktree remove</code>; the branch stays.</p><span class="tag safe">new · safe when clean</span></div>
       <div class="find"><h3>More developer caches</h3><p>Homebrew, Yarn, pnpm, Bun, Cargo, Maven, CocoaPods, conda, uv, Playwright, JetBrains, Android emulators, nvm and rustup.</p><span class="tag safe">new · safe</span></div>
-      <div class="find"><h3>Things you chose to keep</h3><p>LM Studio and Hugging Face models, Android system images, Python venvs, old agent worktrees, the biggest videos in Downloads.</p><span class="tag check">check first</span></div>
+      <div class="find"><h3>Things you chose to keep</h3><p>LM Studio and Hugging Face models, Android system images, Python venvs, the biggest videos in Downloads.</p><span class="tag check">check first</span></div>
     </div>
   </section>
 
@@ -281,7 +282,7 @@
   <section aria-labelledby="safe">
     <h2 id="safe">Built to be trusted with your disk</h2>
     <div class="safety">
-      <div><h3>Runs only on your Mac</h3><p>A tiny local server on 127.0.0.1. No network requests, no analytics, no account. Every request needs a token created at launch.</p></div>
+      <div><h3>Runs only on your Mac</h3><p>A tiny local server on 127.0.0.1. No network requests, no analytics, no account. The page only opens with a key created at launch, so other websites and programs can't use it.</p></div>
       <div><h3>Can't touch what matters</h3><p>Core folders, keychains, iCloud Drive, Mail, Messages, Photos libraries, Docker's data and <code>.git</code> folders are always refused.</p></div>
       <div><h3>Explains every suggestion</h3><p>Each item says what it is and what rebuilds it, so you know why it's safe before you delete it.</p></div>
       <div><h3>Small enough to read</h3><p>One Python file and one HTML file, no dependencies, MIT licensed. Audit it in an afternoon.</p></div>

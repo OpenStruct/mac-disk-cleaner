@@ -17,9 +17,11 @@ jobs:
         run: /usr/bin/python3 -m unittest test_diskclean
       - name: Server starts and serves the UI
         run: |
-          python diskclean.py --no-open --no-scan --no-history --port 8799 &
+          python diskclean.py --no-open --no-scan --no-history --port 8799 > server.log &
           sleep 2
-          curl -fsS http://127.0.0.1:8799/ | grep -q "Mac Disk Cleaner"
+          url=$(grep -o 'http://127.0.0.1:8799/?k=[A-Za-z0-9_-]*' server.log)
+          curl -fsS "$url" | grep -q "Mac Disk Cleaner"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8799/)" = "403"
           curl -fsS -o /dev/null http://127.0.0.1:8799/static/MonaSans.woff2
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8799/api/status)" = "403"
   app:

@@ -67,7 +67,7 @@ curl -L https://github.com/OpenStruct/mac-disk-cleaner/archive/refs/tags/v1.1.0.
 python3 mac-disk-cleaner-1.1.0/diskclean.py
 ```
 
-Your browser opens `http://127.0.0.1:8765` and scanning starts. A full home folder (~5 million files) takes a few minutes.
+Your browser opens `http://127.0.0.1:8765/?k=…` (the key in the link changes every run and is what lets the page in) and scanning starts. A full home folder (~5 million files) takes a few minutes.
 
 Options: `--port 9000` (`0` picks a free port), `--no-open` (don't open a browser), `--no-scan` (don't scan on launch), `--no-history` (don't remember folder sizes between scans), `--version`.
 
@@ -80,7 +80,8 @@ Both the app and the command line use the `python3` from Apple's Command Line To
   - **Apps you haven't opened in 3 months**, with size and last-opened date (Trash only);
   - **Leftovers from deleted apps** in your Library;
   - **Forgotten downloads**: old installers and big files nobody has opened for months.
-- **What changed** — compares this scan with the last one and shows which folders grew or shrank.
+  - **Git worktrees**: each extra checkout with its branch and uncommitted changes; clean ones are removed with `git worktree remove`.
+- **What changed** — compares this scan with the last one, shows which folders grew or shrank, and lets you clear them right there.
 - **Explore** — a treemap of any folder, so the 162 GB tile is impossible to miss. Click to drill down; caches that are safe to delete show in green.
 - **Largest files** — the 300 biggest files, with Show in Finder, Trash and Delete on each.
 
@@ -105,6 +106,7 @@ Both the app and the command line use the `python3` from Apple's Command Line To
 | Toolchains & models | Android emulators, nvm Node versions, rustup toolchains, Ollama models | check first |
 | System Data | Time Machine local snapshots | delete with `tmutil` |
 | System Data | iPhone/iPad backups, macOS installers, opened Mail attachments | check first |
+| Git worktrees | linked worktrees made by you or coding agents (Claude Code, Cursor, …) | removed with `git worktree remove` when clean |
 | Unused apps | apps not opened for 3 months | Trash only |
 | Leftovers | app data and containers of apps no longer installed | check first |
 | Downloads | installers older than 2 weeks, big files untouched for 3 months | check first |
@@ -112,7 +114,7 @@ Both the app and the command line use the `python3` from Apple's Command Line To
 
 ## Safety
 
-- **Runs only on your Mac.** No account, no telemetry, no network calls. The server listens on `127.0.0.1` only, and every API request needs a random token generated at launch, so other websites can't drive it.
+- **Runs only on your Mac.** No account, no telemetry, no network calls. The server listens on `127.0.0.1` only, and the page only loads with a random key created at launch, and every API request needs it, so neither websites nor other programs on your Mac can drive it.
 - **Only inside your home folder.** The one exception: unused apps and old macOS installers in `/Applications` can be moved to the Trash (never deleted permanently), and apps protected by macOS, like Safari, are never offered. Core folders (`~/Documents`, `~/Library`, …) can't be removed as a whole, and keychains, iCloud Drive, Mail, Messages, Photos libraries, Docker's data folder and `.git` folders are always refused.
 - **Trash or delete — your call.** *Move to Trash* is reversible. *Delete permanently* frees space immediately and is meant for caches.
 - **Read the code.** It's one Python file and one HTML file, plus a small Swift wrapper for the app. No dependencies.

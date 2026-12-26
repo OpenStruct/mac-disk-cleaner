@@ -285,21 +285,95 @@ class SmallTests(unittest.TestCase):
         self.assertEqual(dc.ago(now - 800 * dc.DAY, now), "2 years ago")
         self.assertEqual(dc.parse_md_date("(null)"), None)
 
-    def test_app_mode_exits_when_parent_goes(self):
-        import subprocess, urllib.request
-        p = subprocess.Popen([sys.executable, dc.__file__, "--app", "--port", "0", "--no-scan", "--no-history"],
+    def test_app_mode_needs_key_and_exits_with_parent(self):
+        import subprocess, urllib.request, urllib.error
+        key = "k" * 40
+        p = subprocess.Popen([sys.executable, "-I", dc.__file__, "--app", "--port", "0", "--no-scan", "--no-history"],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=dict(os.environ, HOME=FAKE_HOME))
         try:
+            p.stdin.write((key + "\n").encode()); p.stdin.flush()
             line = p.stdout.readline().decode()
             self.assertTrue(line.startswith("MDC_READY http://127.0.0.1:"), line)
-            html = urllib.request.urlopen(line.split()[1], timeout=5).read().decode()
+            base = line.split()[1]
+            self.assertNotIn(key, line)                       # the key never appears in output
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(base, timeout=5)        # no key: no page, no token
+            self.assertEqual(e.exception.code, 403)
+            with self.assertRaises(urllib.error.HTTPError):
+                urllib.request.urlopen(base + "?k=wrong", timeout=5)
+            html = urllib.request.urlopen(base + "?k=" + key, timeout=5).read().decode()
             self.assertIn("const APP = true", html)
+            self.assertIn(f'const TOKEN = "{key}"', html)
             p.stdin.close()
             self.assertEqual(p.wait(timeout=5), 0)
         finally:
             if p.poll() is None:
                 p.kill()
             p.stdout.close()
+
+    def test_app_mode_refuses_missing_key(self):
+        import subprocess
+        r = subprocess.run([sys.executable, dc.__file__, "--app", "--port", "0", "--no-scan"], input=b"short\n",
+                           capture_output=True, timeout=10, env=dict(os.environ, HOME=FAKE_HOME))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn(b"MDC_READY", r.stdout)
+
+
+class WorktreeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import subprocess, shutil as sh
+        if not sh.which("git"):
+            raise unittest.SkipTest("git not installed")
+        cls.base = os.path.join(FAKE_HOME, "wt")
+        repo = os.path.join(cls.base, "repo")
+        os.makedirs(repo)
+        run = lambda *a, cwd=repo: subprocess.run(["git", "-c", "user.email=t@example.com", "-c", "user.name=t", *a],
+                                                  cwd=cwd, check=True, capture_output=True)
+        run("init", "-q", "-b", "main")
+        mk(os.path.join(repo, "README.md"), 10)
+        run("add", "."); run("commit", "-qm", "init")
+        cls.clean = os.path.join(cls.base, "agents/clean-task")
+        cls.dirty = os.path.join(cls.base, "agents/dirty-task")
+        run("worktree", "add", "-q", "-b", "clean-task", cls.clean)
+        run("worktree", "add", "-q", "-b", "dirty-task", cls.dirty)
+        mk(os.path.join(cls.clean, "node_modules/big.bin"), 1_200_000)   # untracked but ignored below
+        with open(os.path.join(cls.clean, ".gitignore"), "w") as f:
+            f.write("node_modules/\n.gitignore\n")
+        mk(os.path.join(cls.dirty, "notes.txt"), 100)                    # uncommitted work
+        os.makedirs(os.path.join(repo, "sub")); 
+        with open(os.path.join(repo, "sub", ".git"), "w") as f:          # submodule-style .git file
+            f.write("gitdir: ../.git/modules/sub\n")
+        cls.repo, cls.git_ = repo, staticmethod(run)
+
+    def test_scan_finds_each_worktree_once(self):
+        scan = dc.Scan(self.base)
+        scan.run()
+        kinds = {os.path.relpath(p, self.base): k for p, (k, _) in scan.candidates.items()}
+        self.assertEqual(kinds.get("agents/clean-task"), "git_worktree")
+        self.assertEqual(kinds.get("agents/dirty-task"), "git_worktree")
+        self.assertNotIn("agents/clean-task/node_modules", kinds)   # inside a worktree: reported with it
+        self.assertNotIn("repo/sub", kinds)                          # submodules are not worktrees
+        self.assertNotIn("repo", kinds)                              # the main checkout is never offered
+
+    def test_suggestions_and_safe_removal(self):
+        scan = dc.Scan(self.base)
+        scan.run()
+        with Patch(MIN_SUGGEST=1):
+            sugs = {os.path.basename(s["path"]): s for s in dc.build_suggestions(scan) if s.get("group") == "worktrees"}
+        self.assertEqual(sugs["clean-task"]["action"], "run")
+        self.assertIn("Nothing uncommitted", sugs["clean-task"]["detail"])
+        self.assertEqual(sugs["dirty-task"]["action"], "info")       # never removable with uncommitted work
+        self.assertIn("1 uncommitted change", sugs["dirty-task"]["detail"])
+        with self.assertRaises(OSError):
+            dc.remove_worktree(self.dirty)                           # git refuses; nothing lost
+        self.assertTrue(os.path.exists(os.path.join(self.dirty, "notes.txt")))
+        dc.remove_worktree(self.clean)
+        self.assertFalse(os.path.exists(self.clean))
+        branches = self.git_("branch", "--list", "clean-task").stdout.decode()
+        self.assertIn("clean-task", branches)                        # the branch survives
+        listed = self.git_("worktree", "list").stdout.decode()
+        self.assertNotIn("clean-task", listed.replace("[clean-task]", ""))
 
 
 

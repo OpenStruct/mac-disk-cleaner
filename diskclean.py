@@ -29,7 +29,7 @@ __version__ = "1.1.0"
 
 HOME = os.path.expanduser("~")
 HERE = Path(__file__).resolve().parent
-TOKEN = secrets.token_urlsafe(24)
+TOKEN = secrets.token_urlsafe(24)   # also the key in the page URL; in app mode the app supplies it
 
 MIN_KEEP_DIR = 1_000_000      # dirs smaller than this are folded into "smaller items"
 MAX_KEEP_DIRS = 300
@@ -93,8 +93,6 @@ def classify(name, siblings, parent):
         return "gradle_project"
     if name in ("venv", ".venv"):
         return "venv"
-    if name == "worktrees" and os.path.basename(parent) in (".claude", ".worktrees"):
-        return "worktrees"
     return None
 
 
@@ -109,7 +107,7 @@ KIND_INFO = {
     "derived_data": ("Xcode DerivedData", "safe", "Xcode's build cache. Xcode rebuilds it as needed."),
     "gradle_project": ("Gradle project cache", "safe", "Per-project Gradle cache, regenerated on next build."),
     "venv": ("Python virtual environment", "caution", "Can be recreated from requirements, but only if the project has a requirements/pyproject file."),
-    "worktrees": ("Agent / git worktrees", "caution", "Extra checkouts made by coding agents. Check for uncommitted work first, then remove with `git worktree remove`."),
+    "git_worktree": ("Git worktree", "caution", "An extra checkout of a repository, made by you or a coding agent."),
 }
 
 
@@ -140,6 +138,9 @@ class Scan:
             return node
 
         siblings = {e.name for e in entries}
+        worktree = (not in_candidate and path != self.root and ".git" in siblings
+                    and worktree_gitdir(path) is not None)
+        in_candidate = in_candidate or worktree
         sub_jobs = []   # (entry, kind)
         files = []
         for e in entries:
@@ -178,6 +179,9 @@ class Scan:
             children = [run(j) for j in sub_jobs]
 
         node.size = sum(sz for _, sz in files) + sum(c.size for c in children)
+        if worktree:
+            with self.lock:
+                self.candidates[path] = ("git_worktree", node.size)
         node.nfiles = len(files) + sum(c.nfiles for c in children)
 
         children.sort(key=lambda c: c.size, reverse=True)
@@ -602,6 +606,85 @@ def macos_installers():
     return out
 
 
+def worktree_gitdir(path):
+    """The git metadata folder of a linked worktree (…/.git/worktrees/<name>), or None.
+
+    A linked worktree has a .git *file* saying "gitdir: <repo>/.git/worktrees/<name>";
+    submodules also use a .git file, but point into .git/modules, so they don't match."""
+    try:
+        with open(os.path.join(path, ".git")) as f:
+            text = f.read(4096).strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not text.startswith("gitdir:"):
+        return None
+    gd = os.path.normpath(os.path.join(path, text[len("gitdir:"):].strip()))
+    return gd if os.path.basename(os.path.dirname(gd)) == "worktrees" else None
+
+
+def git(args, timeout=60):
+    try:
+        r = subprocess.run(["git"] + args, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as e:
+        return 1, "", str(e)
+    return r.returncode, r.stdout, r.stderr
+
+
+def worktree_state(path):
+    """What it takes to remove a worktree safely: branch, uncommitted changes, lock, last commit."""
+    gd = worktree_gitdir(path)
+    if gd is None:
+        return None
+    if not os.path.isdir(gd):
+        return {"stale": True}
+    common = os.path.dirname(os.path.dirname(gd))          # <repo>/.git
+    code, branch, _ = git(["-C", path, "rev-parse", "--abbrev-ref", "HEAD"])
+    code2, status, err = git(["-C", path, "status", "--porcelain"], 120)
+    _, last, _ = git(["-C", path, "log", "-1", "--format=%ct"])
+    return {"stale": False, "common": common, "repo": os.path.dirname(common) if os.path.basename(common) == ".git" else common,
+            "branch": branch.strip() if code == 0 else "?", "changes": len(status.splitlines()) if code2 == 0 else None,
+            "locked": os.path.exists(os.path.join(gd, "locked")), "last": int(last.strip()) if last.strip().isdigit() else None}
+
+
+def remove_worktree(path):
+    """`git worktree remove` (never --force): git itself refuses if anything uncommitted is left."""
+    st = worktree_state(path)
+    if not st or st["stale"]:
+        raise OSError("not a git worktree any more")
+    if st["locked"]:
+        raise OSError("this worktree is locked; unlock it with `git worktree unlock` first")
+    code, _, err = git(["--git-dir", st["common"], "worktree", "remove", path], 600)
+    if code != 0:
+        raise OSError(err.strip().replace("fatal: ", "") or "git refused to remove the worktree")
+    git(["--git-dir", st["common"], "worktree", "prune"])
+
+
+def worktree_item(path, size):
+    """A suggestion for one worktree, or None for a folder that only looks like one."""
+    st = worktree_state(path)
+    if st is None:
+        return None
+    name = os.path.basename(path)
+    if st["stale"]:
+        return dict(title=f"Orphaned worktree: {name}", safety="caution", action="delete",
+                    why="A worktree whose repository no longer tracks it (the repository was moved or deleted). "
+                        "Look inside before deleting: anything not pushed elsewhere is only here.")
+    repo = os.path.basename(st["repo"])
+    when = f", last commit {ago(st['last'])}" if st["last"] else ""
+    detail = f"Branch {st['branch']} of {repo}{when}."
+    if st["locked"]:
+        return dict(title=f"Worktree: {name}", safety="caution", action="info", detail=detail + " Locked.",
+                    why="Locked with `git worktree lock`, usually because a tool is still using it. Unlock it first.")
+    if st["changes"]:
+        n = st["changes"]
+        return dict(title=f"Worktree: {name}", safety="caution", action="info",
+                    detail=detail + f" {n} uncommitted change{'s' if n != 1 else ''}.",
+                    why="Has work that isn't committed. Commit or stash it in the worktree, then scan again to remove it here.")
+    return dict(title=f"Worktree: {name}", safety="safe", action="run", runId="worktree", detail=detail + " Nothing uncommitted.",
+                why="Removed with `git worktree remove`: the checkout goes, the branch and its commits stay in the repository. "
+                    "Files git ignores (build output, node_modules, .env) are deleted with it.")
+
+
 def build_suggestions(scan, notes=None, deep=None):
     """Everything worth cleaning, largest first. deep: also check apps, downloads and system data
     (default: when the scan covers the whole home folder)."""
@@ -635,6 +718,12 @@ def build_suggestions(scan, notes=None, deep=None):
             notes.append(f"{label} couldn't be checked ({e.__class__.__name__}).")
 
     for path, (kind, size) in scan.candidates.items():
+        if kind == "git_worktree":
+            item = worktree_item(path, size)
+            if item:
+                add(path, size, item.pop("title"), item.pop("safety"), item.pop("why"), item.pop("action"),
+                    None, group="worktrees", **item)
+            continue
         title, safety, why = KIND_INFO[kind]
         add(path, size, title, safety, why)
 
@@ -703,7 +792,7 @@ def build_suggestions(scan, notes=None, deep=None):
             guarded(label, fn)
 
     # Drop suggestions nested inside another removable suggestion (a command-only parent keeps its children).
-    removable = sorted(p for p, s in out.items() if s["action"] == "delete")
+    removable = sorted(p for p, s in out.items() if s["action"] == "delete" or s.get("group") == "worktrees")
     result = [s for p, s in out.items() if not any(p.startswith(q + os.sep) for q in removable if q != p)]
     result.sort(key=lambda s: s["size"] or 0, reverse=True)
     return result
@@ -821,7 +910,7 @@ def empty_trash():
         delete_forever(e.path)
 
 
-def delete_tm_snapshots():
+def delete_tm_snapshots(data=None):
     """Delete every local Time Machine snapshot, asking for an administrator password if macOS needs one."""
     failed = []
     for d in tm_snapshot_dates():
@@ -841,7 +930,18 @@ def delete_tm_snapshots():
         raise OSError(f"{len(left)} snapshots are still there. A backup may be running; try again after it finishes.")
 
 
-RUN_ACTIONS = {"tm_snapshots": delete_tm_snapshots}
+def run_remove_worktree(data):
+    path = data.get("path")
+    known = [s for s in STATE["suggestions"] or [] if s.get("runId") == "worktree" and s["path"] == path]
+    if not known or not is_deletable(path)[0]:
+        raise OSError("not a worktree from this scan")
+    remove_worktree(path)
+    scan = STATE["scan"]
+    if scan:
+        scan.remove(path, known[0]["size"])
+
+
+RUN_ACTIONS = {"tm_snapshots": delete_tm_snapshots, "worktree": run_remove_worktree}
 
 
 def disk_info():
@@ -962,6 +1062,14 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def send_text(self, text, code):
+        body = text.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def send_json(self, obj, code=200):
         body = json.dumps(obj).encode()
         self.send_response(code)
@@ -996,6 +1104,10 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         if u.path == "/":
+            # The page carries the API token, so only someone who has the launch URL may load it
+            # (otherwise any local program could read the token and act with this app's disk access).
+            if not secrets.compare_digest(q.get("k", ""), TOKEN):
+                return self.send_text("Open Mac Disk Cleaner from the app, or use the link printed in Terminal.", 403)
             html = ((HERE / "index.html").read_text().replace("__TOKEN__", TOKEN)
                     .replace("__HOME__", json.dumps(HOME)).replace("__VERSION__", __version__)
                     .replace("__APP__", "true" if APP_MODE else "false"))
@@ -1079,10 +1191,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error": "wait for the scan to finish"}, 409)
             before = disk_info()["free"]
             try:
-                action()
+                with STATE_LOCK:
+                    action(data)
             except (OSError, subprocess.SubprocessError) as e:
                 return self.send_json({"error": str(e)}, 500)
-            STATE["suggestions"] = [s for s in STATE["suggestions"] if s.get("runId") != data.get("id")]
+            if data.get("id") == "worktree":
+                p = data.get("path")
+                STATE["suggestions"] = [s for s in STATE["suggestions"] if s["path"] != p and not s["path"].startswith(p + os.sep)]
+            else:
+                STATE["suggestions"] = [s for s in STATE["suggestions"] if s.get("runId") != data.get("id")]
             return self.send_json({"ok": True, "freed": disk_info()["free"] - before, "disk": disk_info()})
 
         if u.path == "/api/remove":
@@ -1140,6 +1257,14 @@ def watch_parent():
         os._exit(0)
 
 
+def read_app_key():
+    """In app mode the first line of stdin is the key the app chose (never on the command line or in the environment)."""
+    key = sys.stdin.buffer.readline().decode("ascii", "replace").strip()
+    if len(key) < 32 or not re.match(r"^[A-Za-z0-9_-]+$", key):
+        sys.exit("app mode needs a key of at least 32 URL-safe characters on stdin")
+    return key
+
+
 def main():
     global APP_MODE, HISTORY
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1150,13 +1275,17 @@ def main():
     ap.add_argument("--no-history", action="store_true", help="don't remember folder sizes between scans")
     ap.add_argument("--app", action="store_true", help=argparse.SUPPRESS)  # used by Mac Disk Cleaner.app
     args = ap.parse_args()
+    global TOKEN
     APP_MODE = args.app
     HISTORY = not args.no_history
+    if APP_MODE:
+        TOKEN = read_app_key()
 
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    url = f"http://127.0.0.1:{srv.server_address[1]}/"
+    base = f"http://127.0.0.1:{srv.server_address[1]}/"
+    url = f"{base}?k={TOKEN}"
     if APP_MODE:
-        print(f"MDC_READY {url}", flush=True)
+        print(f"MDC_READY {base}", flush=True)      # the app already knows the key
         threading.Thread(target=watch_parent, daemon=True).start()
     else:
         print(f"Mac Disk Cleaner {__version__} running at {url}  (Ctrl+C to stop)")

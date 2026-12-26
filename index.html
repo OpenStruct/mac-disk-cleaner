@@ -173,7 +173,7 @@
   .row .d { font-size: 13px; color: var(--ink); margin-top: 4px; }
   .delta { text-align: right; font-size: 15px; white-space: nowrap; font-weight: 600; }
   .delta.up { color: var(--danger); } .delta.down { color: var(--safe); }
-  .changes .row { grid-template-columns: minmax(0, 1fr) 120px 110px auto; }
+  .changes .row { grid-template-columns: minmax(0, 1fr) 120px 110px 120px; }
   .empty { padding: 48px 24px; text-align: center; color: var(--ink-soft); }
   .welcome { padding: 72px 0; max-width: 620px; }
   .welcome h1 { font-size: clamp(32px, 5vw, 48px); line-height: 1.05; margin: 0 0 16px; font-stretch: 118%; font-weight: 750; letter-spacing: -0.02em; }
@@ -406,14 +406,24 @@ async function remove(paths, mode, total) {
                      : forever ? `Deleted ${fmt(freed)}.` : `Moved ${fmt(freed)} to the Trash.`);
     selected.clear();
     await Promise.all([loadClean(), browse(curPath), loadFiles()]);
+    document.querySelectorAll("#tab-changes [data-path]").forEach(el => { if (paths.includes(el.dataset.path)) el.closest(".row")?.remove(); });
   } catch (e) { toast(e.message); }
 }
 
-async function runAction(id, title) {
-  if (!await confirmBox(`Delete ${title}?`, "macOS may ask for your administrator password. Your Time Machine backup disk is not touched.", [], "Delete snapshots")) return;
-  toast("Deleting snapshots… this can take a minute.");
-  try { const r = await api("/api/run", { id }); showDisk(r.disk); toast(`Done, ${fmt(Math.max(0, r.freed))} freed.`); loadClean(); }
-  catch (e) { toast(e.message); }
+async function runAction(id, title, path, size) {
+  const wt = id === "worktree";
+  const ok = wt
+    ? await confirmBox(`Remove ${title.replace(/^Worktree: /, "this worktree: ")}?`,
+        `Runs <code>git worktree remove</code> and frees <b>${fmt(size)}</b>. The branch and its commits stay in the repository. Files git ignores in it (build output, <code>node_modules</code>, <code>.env</code>) are deleted too.`, [path], "Remove worktree")
+    : await confirmBox(`Delete ${title}?`, "macOS may ask for your administrator password. Your Time Machine backup disk is not touched.", [], "Delete snapshots");
+  if (!ok) return;
+  toast(wt ? "Removing the worktree…" : "Deleting snapshots… this can take a minute.");
+  try {
+    const r = await api("/api/run", { id, path });
+    showDisk(r.disk);
+    toast(wt ? `Worktree removed, ${fmt(size)} freed.` : `Done, ${fmt(Math.max(0, r.freed))} freed.`);
+    await Promise.all([loadClean(), browse(curPath || rootPath), loadFiles()]);
+  } catch (e) { toast(e.message); }
 }
 
 async function emptyTrash() {
@@ -432,7 +442,7 @@ document.addEventListener("click", e => {
   else if (act === "open") { showTab("explore"); browse(path); }
   else if (act === "copy") { copyText(b.dataset.cmd).then(() => toast("Copied. Paste it into Terminal."), () => toast("Couldn't copy. Select the command and copy it.")); }
   else if (act === "empty") emptyTrash();
-  else if (act === "run") runAction(b.dataset.id, b.dataset.title);
+  else if (act === "run") runAction(b.dataset.id, b.dataset.title, path, +size);
 });
 
 const iconBtns = (p, size, trashOnly) => `
@@ -459,6 +469,7 @@ async function loadClean() {
     ["Safe to delete", "rebuilt automatically when needed", safe],
     ["Check first", "may hold things you want to keep", plain.filter(s => s.safety !== "safe" && s.action === "delete")],
     ["System data", "what macOS counts as “System Data”", inGroup("system")],
+    ["Git worktrees", "extra checkouts made by you or coding agents", inGroup("worktrees")],
     ["Apps you haven't opened in 3 months", "moved to the Trash, never deleted outright", inGroup("apps")],
     ["Leftovers from deleted apps", "data from apps that are no longer installed", inGroup("leftovers")],
     ["Forgotten downloads", "old installers and big files in Downloads", inGroup("downloads")],
@@ -478,7 +489,8 @@ async function loadClean() {
       <div class="size num" ${s.size == null ? 'title="macOS doesn\'t report snapshot sizes; the space shows up as free once they are deleted."' : ""}>${s.size == null ? "size varies" : fmt(s.size)}</div>
       <div class="acts">${
         s.action === "delete" ? iconBtns(s.path, s.size, s.trashOnly)
-        : s.action === "run" ? `<button class="btn sm" data-act="run" data-id="${esc(s.runId)}" data-title="${esc(s.title)}">Delete snapshots</button>`
+        : s.action === "run" ? `${s.runId === "worktree" ? `<button class="icon" title="Show in Finder" aria-label="Show in Finder" data-act="reveal" data-path="${esc(s.path)}">${ICON.reveal}</button>` : ""}<button class="btn sm" data-act="run" data-id="${esc(s.runId)}" data-path="${esc(s.path)}" data-size="${s.size || 0}" data-title="${esc(s.title)}">${s.runId === "worktree" ? "Remove worktree" : "Delete snapshots"}</button>`
+        : s.action === "info" ? `<button class="icon" title="Show in Finder" aria-label="Show in Finder" data-act="reveal" data-path="${esc(s.path)}">${ICON.reveal}</button>`
         : s.action === "command" ? `<button class="icon" title="Show in Finder" aria-label="Show in Finder" data-act="reveal" data-path="${esc(s.path)}">${ICON.reveal}</button><button class="btn sm" data-act="copy" data-cmd="${esc(s.command)}">${ICON.copy.replace("<svg", '<svg width="15" height="15"')} Copy command</button>`
         : `<button class="btn sm" data-act="empty">Empty Trash</button>`}</div>
     </div>`;
@@ -536,7 +548,7 @@ async function loadChanges() {
         <div class="p">${i.gone ? esc(tilde(i.path)) : `<a data-act="open" data-path="${esc(i.path)}">${esc(tilde(i.path))}</a>`}</div></div>
       <div class="size num" style="color:var(--ink-soft)">${i.gone ? "" : fmt(i.size)}</div>
       <div class="delta num ${i.delta > 0 ? "up" : "down"}">${i.delta > 0 ? "+" : "−"}${fmt(Math.abs(i.delta))}</div>
-      <div class="acts">${i.gone ? "" : `<button class="icon" title="Show in Finder" aria-label="Show in Finder" data-act="reveal" data-path="${esc(i.path)}">${ICON.reveal}</button>`}</div>
+      <div class="acts">${i.gone ? "" : iconBtns(i.path, i.size)}</div>
     </div>`;
   const sect = (title, sub, list) => list.length ? `<div class="group-title"><h2>${title}</h2><span>${sub}</span></div><div class="card list changes">${list.map(row).join("")}</div>` : "";
   el.innerHTML = `
