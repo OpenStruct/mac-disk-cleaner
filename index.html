@@ -168,10 +168,18 @@
   .badge.safe { background: var(--safe-bg); color: var(--safe); }
   .badge.caution { background: var(--caution-bg); color: var(--caution); }
 
+  .notes { display: grid; gap: 8px; margin: 0 0 20px; }
+  .note { font-size: 13px; color: var(--caution); background: var(--caution-bg); border-radius: 10px; padding: 10px 14px; }
+  .row .d { font-size: 13px; color: var(--ink); margin-top: 4px; }
+  .delta { text-align: right; font-size: 15px; white-space: nowrap; font-weight: 600; }
+  .delta.up { color: var(--danger); } .delta.down { color: var(--safe); }
+  .changes .row { grid-template-columns: minmax(0, 1fr) 120px 110px auto; }
   .empty { padding: 48px 24px; text-align: center; color: var(--ink-soft); }
   .welcome { padding: 72px 0; max-width: 620px; }
   .welcome h1 { font-size: clamp(32px, 5vw, 48px); line-height: 1.05; margin: 0 0 16px; font-stretch: 118%; font-weight: 750; letter-spacing: -0.02em; }
   .welcome p { color: var(--ink-soft); font-size: 17px; margin: 0 0 28px; }
+  .welcome .fda-tip { font-size: 14px; margin: 28px 0 0; max-width: 56ch; }
+  .welcome .fda-tip a { color: var(--ink); }
   footer { color: var(--ink-faint); font-size: 12px; padding: 40px 0 32px; }
   footer a { color: inherit; }
 
@@ -235,17 +243,21 @@
 
   <section id="welcome" class="welcome" hidden>
     <h1>Find out what's really filling your Mac.</h1>
-    <p>Scans your home folder, sizes every folder, and points out build caches, Xcode leftovers and package caches you can delete safely. Everything runs on your Mac.</p>
+    <p>Scans your home folder, sizes every folder, and points out caches, Xcode leftovers, apps you no longer use, forgotten downloads and hidden System Data you can clear safely. Everything runs on your Mac.</p>
     <button class="btn primary" id="welcomeScan">Scan my home folder</button>
+    <p class="fda-tip" id="fdaTip" hidden>Tip: macOS hides iPhone backups, Mail and some app data until you give Mac Disk Cleaner
+      <b>Full Disk Access</b>. <a href="#" id="fdaLink">Open Privacy settings</a>, turn it on, then reopen the app.</p>
   </section>
 
   <section id="app" hidden>
     <nav class="tabs" role="tablist">
       <button role="tab" data-tab="clean" aria-selected="true">Clean up <span class="count" id="nClean"></span></button>
+      <button role="tab" data-tab="changes" aria-selected="false">What changed <span class="count" id="nChanges"></span></button>
       <button role="tab" data-tab="explore" aria-selected="false">Explore</button>
       <button role="tab" data-tab="files" aria-selected="false">Largest files</button>
     </nav>
     <div id="tab-clean"></div>
+    <div id="tab-changes" hidden></div>
     <div id="tab-explore" hidden></div>
     <div id="tab-files" hidden></div>
   </section>
@@ -265,6 +277,12 @@
 <script>
 const TOKEN = "__TOKEN__";
 const HOME = __HOME__;
+const APP = __APP__;   // true inside Mac Disk Cleaner.app
+const FDA_WHO = APP ? "Mac Disk Cleaner" : "your terminal app";
+function copyText(text) {
+  const native = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.copy;
+  return native ? Promise.resolve(native.postMessage(text)) : navigator.clipboard.writeText(text);
+}
 const $ = s => document.querySelector(s);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const tilde = p => p === HOME ? "~" : p.startsWith(HOME + "/") ? "~" + p.slice(HOME.length) : p;
@@ -325,12 +343,13 @@ async function poll() {
   }
   $("#scanBtn").disabled = false;
   $("#status").innerHTML = `<span>Scanned <b>${esc(tilde(sc.root))}</b>: ${fmt(sc.bytes)} in ${sc.files.toLocaleString()} files, ${Math.round(sc.elapsed)}s.</span>` +
-    (sc.errors ? `<span title="Give your terminal Full Disk Access in System Settings → Privacy & Security to include these.">${sc.errors.toLocaleString()} protected items skipped</span>` : "");
+    (sc.errors ? `<span title="Give ${FDA_WHO} Full Disk Access in System Settings → Privacy &amp; Security to include these.">${sc.errors.toLocaleString()} protected items skipped</span>` : "");
   if (!loaded) {
     loaded = true; rootPath = sc.root; $("#app").hidden = false;
-    await Promise.all([loadClean(), browse(sc.root), loadFiles()]);
+    notes = sc.notes || [];
+    await Promise.all([loadClean(), browse(sc.root), loadFiles(), loadChanges()]);
     const tab = location.hash.slice(1);
-    if (["clean", "explore", "files"].includes(tab)) showTab(tab);
+    if (["clean", "changes", "explore", "files"].includes(tab)) showTab(tab);
   }
 }
 
@@ -339,13 +358,18 @@ function startScan(root) {
 }
 $("#scanForm").addEventListener("submit", e => { e.preventDefault(); startScan($("#root").value.trim()); });
 $("#welcomeScan").onclick = () => startScan(HOME);
+if (APP && window.webkit && window.webkit.messageHandlers.fullDiskAccess) {
+  $("#fdaTip").hidden = false;
+  $("#fdaLink").onclick = e => { e.preventDefault(); window.webkit.messageHandlers.fullDiskAccess.postMessage(""); };
+}
 
 // ---------------------------------------------------------------- tabs
 document.querySelectorAll(".tabs button").forEach(b => b.onclick = () => showTab(b.dataset.tab));
+addEventListener("hashchange", () => { const t = location.hash.slice(1); if (loaded && ["clean", "changes", "explore", "files"].includes(t)) showTab(t); });
 function showTab(t) {
   history.replaceState(null, "", "#" + t);
   document.querySelectorAll(".tabs button").forEach(x => x.setAttribute("aria-selected", x.dataset.tab === t));
-  ["clean", "explore", "files"].forEach(k => $("#tab-" + k).hidden = k !== t);
+  ["clean", "changes", "explore", "files"].forEach(k => $("#tab-" + k).hidden = k !== t);
   if (t === "explore") drawMap();
 }
 
@@ -385,6 +409,13 @@ async function remove(paths, mode, total) {
   } catch (e) { toast(e.message); }
 }
 
+async function runAction(id, title) {
+  if (!await confirmBox(`Delete ${title}?`, "macOS may ask for your administrator password. Your Time Machine backup disk is not touched.", [], "Delete snapshots")) return;
+  toast("Deleting snapshots… this can take a minute.");
+  try { const r = await api("/api/run", { id }); showDisk(r.disk); toast(`Done, ${fmt(Math.max(0, r.freed))} freed.`); loadClean(); }
+  catch (e) { toast(e.message); }
+}
+
 async function emptyTrash() {
   if (!await confirmBox("Empty the Trash?", "Everything in the Trash is deleted permanently.", [], "Empty Trash")) return;
   try { const r = await api("/api/empty-trash", {}); toast(`Trash emptied, ${fmt(Math.max(0, r.freed))} freed.`); poll(); loadClean(); }
@@ -399,31 +430,39 @@ document.addEventListener("click", e => {
   else if (act === "trash") remove([path], "trash", +size);
   else if (act === "delete") remove([path], "delete", +size);
   else if (act === "open") { showTab("explore"); browse(path); }
-  else if (act === "copy") { navigator.clipboard.writeText(b.dataset.cmd); toast("Copied. Paste it into Terminal."); }
+  else if (act === "copy") { copyText(b.dataset.cmd).then(() => toast("Copied. Paste it into Terminal."), () => toast("Couldn't copy. Select the command and copy it.")); }
   else if (act === "empty") emptyTrash();
+  else if (act === "run") runAction(b.dataset.id, b.dataset.title);
 });
 
-const iconBtns = (p, size) => `
+const iconBtns = (p, size, trashOnly) => `
   <button class="icon" title="Show in Finder" aria-label="Show in Finder" data-act="reveal" data-path="${esc(p)}">${ICON.reveal}</button>
   <button class="icon" title="Move to Trash" aria-label="Move to Trash" data-act="trash" data-path="${esc(p)}" data-size="${size}">${ICON.trash}</button>
-  <button class="icon del" title="Delete permanently" aria-label="Delete permanently" data-act="delete" data-path="${esc(p)}" data-size="${size}">${ICON.del}</button>`;
+  ${trashOnly ? "" : `<button class="icon del" title="Delete permanently" aria-label="Delete permanently" data-act="delete" data-path="${esc(p)}" data-size="${size}">${ICON.del}</button>`}`;
 
 // ---------------------------------------------------------------- clean up
-let sugs = [];
+let sugs = [], notes = [];
 const selected = new Set();
+const notesHtml = () => notes.length ? `<div class="notes">${notes.map(n => `<div class="note">${esc(n)}</div>`).join("")}</div>` : "";
 
 async function loadClean() {
   sugs = await api("/api/suggestions");
   const el = $("#tab-clean");
   $("#nClean").textContent = sugs.length || "";
-  if (!sugs.length) { el.innerHTML = `<div class="card"><div class="empty">Nothing obvious to clean here. Open Explore to look around.</div></div>`; return; }
-  const safe = sugs.filter(s => s.safety === "safe" && s.action === "delete");
+  if (!sugs.length) { el.innerHTML = notesHtml() + `<div class="card"><div class="empty">Nothing obvious to clean here. Open Explore to look around.</div></div>`; return; }
+  const plain = sugs.filter(s => !s.group);
+  const safe = plain.filter(s => s.safety === "safe" && s.action === "delete");
   const safeTotal = safe.reduce((a, s) => a + s.size, 0);
-  const max = sugs[0].size;
+  const max = Math.max(1, ...sugs.map(s => s.size || 0));
+  const inGroup = g => sugs.filter(s => s.group === g);
   const groups = [
-    ["Safe to delete", "rebuilt automatically when needed", sugs.filter(s => s.safety === "safe" && s.action === "delete")],
-    ["Check first", "may hold things you want to keep", sugs.filter(s => s.safety !== "safe" && s.action === "delete")],
-    ["Clean with a command", "safer than deleting the folder by hand", sugs.filter(s => s.action !== "delete")],
+    ["Safe to delete", "rebuilt automatically when needed", safe],
+    ["Check first", "may hold things you want to keep", plain.filter(s => s.safety !== "safe" && s.action === "delete")],
+    ["System data", "what macOS counts as “System Data”", inGroup("system")],
+    ["Apps you haven't opened in 3 months", "moved to the Trash, never deleted outright", inGroup("apps")],
+    ["Leftovers from deleted apps", "data from apps that are no longer installed", inGroup("leftovers")],
+    ["Forgotten downloads", "old installers and big files in Downloads", inGroup("downloads")],
+    ["Clean with a command", "safer than deleting the folder by hand", plain.filter(s => s.action !== "delete")],
   ].filter(g => g[2].length);
 
   const row = s => `
@@ -431,22 +470,24 @@ async function loadClean() {
       ${s.action === "delete" ? `<input type="checkbox" data-path="${esc(s.path)}" ${selected.has(s.path) ? "checked" : ""} aria-label="Select ${esc(s.title)}">` : "<span></span>"}
       <div style="min-width:0">
         <div class="t">${esc(s.title)}</div>
-        <div class="p"><a data-act="open" data-path="${esc(s.path)}">${esc(tilde(s.path))}</a></div>
+        <div class="p">${s.where ? esc(s.where) : s.path.startsWith(HOME + "/") ? `<a data-act="open" data-path="${esc(s.path)}">${esc(tilde(s.path))}</a>` : esc(s.path)}</div>
+        ${s.detail ? `<div class="d">${esc(s.detail)}</div>` : ""}
         <div class="w">${esc(s.why).replace(/`([^`]+)`/g, "<code>$1</code>")}${s.command ? ` <code>${esc(s.command)}</code>` : ""}</div>
       </div>
-      <div class="rel"><span style="width:${Math.max(2, s.size / max * 100)}%"></span></div>
-      <div class="size num">${fmt(s.size)}</div>
+      <div class="rel"><span style="width:${s.size ? Math.max(2, s.size / max * 100) : 0}%"></span></div>
+      <div class="size num" ${s.size == null ? 'title="macOS doesn\'t report snapshot sizes; the space shows up as free once they are deleted."' : ""}>${s.size == null ? "size varies" : fmt(s.size)}</div>
       <div class="acts">${
-        s.action === "delete" ? iconBtns(s.path, s.size)
+        s.action === "delete" ? iconBtns(s.path, s.size, s.trashOnly)
+        : s.action === "run" ? `<button class="btn sm" data-act="run" data-id="${esc(s.runId)}" data-title="${esc(s.title)}">Delete snapshots</button>`
         : s.action === "command" ? `<button class="icon" title="Show in Finder" aria-label="Show in Finder" data-act="reveal" data-path="${esc(s.path)}">${ICON.reveal}</button><button class="btn sm" data-act="copy" data-cmd="${esc(s.command)}">${ICON.copy.replace("<svg", '<svg width="15" height="15"')} Copy command</button>`
         : `<button class="btn sm" data-act="empty">Empty Trash</button>`}</div>
     </div>`;
 
-  el.innerHTML = `
+  el.innerHTML = notesHtml() + `
     <div class="summary">
       <div>
         <div class="big num">${fmt(safeTotal)}</div>
-        <p>can be deleted safely. These are caches and build output that your tools recreate on their own. Items under “Check first” are worth a look before you remove them.</p>
+        <p>can be deleted safely. These are caches and build output that your tools recreate on their own. The other sections are worth a look before you remove anything.</p>
       </div>
       <button class="btn primary" id="selSafe">Select everything safe</button>
     </div>
@@ -469,10 +510,43 @@ async function loadClean() {
   el.querySelectorAll("input[type=checkbox]").forEach(b => b.onchange = () => { b.checked ? selected.add(b.dataset.path) : selected.delete(b.dataset.path); update(); });
   $("#selSafe").onclick = () => { safe.forEach(s => selected.add(s.path)); el.querySelectorAll("input[type=checkbox]").forEach(b => b.checked = selected.has(b.dataset.path)); update(); };
   $("#selClear").onclick = () => { selected.clear(); el.querySelectorAll("input[type=checkbox]").forEach(b => b.checked = false); update(); };
-  const bulk = mode => { const items = sugs.filter(s => selected.has(s.path)); remove(items.map(s => s.path), mode, items.reduce((a, s) => a + s.size, 0)); };
+  const bulk = mode => {
+    const items = sugs.filter(s => selected.has(s.path));
+    if (mode === "delete" && items.some(s => s.trashOnly)) { toast("Apps can only be moved to the Trash. Use Move to Trash, or unselect them."); return; }
+    remove(items.map(s => s.path), mode, items.reduce((a, s) => a + s.size, 0));
+  };
   $("#bTrash").onclick = () => bulk("trash");
   $("#bDel").onclick = () => bulk("delete");
   update();
+}
+
+// ---------------------------------------------------------------- what changed
+const since = t => { const d = Math.round((Date.now() / 1000 - t) / 86400);
+  return d < 1 ? "earlier today" : d < 2 ? "yesterday" : `${d} days ago`; };
+async function loadChanges() {
+  const c = await api("/api/changes"), el = $("#tab-changes");
+  if (!c) { $("#nChanges").textContent = ""; el.innerHTML = `<div class="card"><div class="empty">History is turned off for this session.</div></div>`; return; }
+  if (c.first) { $("#nChanges").textContent = ""; el.innerHTML = `<div class="card"><div class="empty">This is the first scan of this folder. Scan it again in a few days to see what grew.</div></div>`; return; }
+  const d = c.total - c.totalBefore;
+  $("#nChanges").textContent = Math.abs(d) >= 1e9 ? (d > 0 ? "+" : "−") + fmt(Math.abs(d)) : "";
+  const when = new Date(c.since * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+  const row = i => `
+    <div class="row">
+      <div style="min-width:0"><div class="t">${esc(i.path.split("/").pop() || i.path)}${i.new ? '<span class="badge caution">new</span>' : i.gone ? '<span class="badge safe">gone</span>' : ""}</div>
+        <div class="p">${i.gone ? esc(tilde(i.path)) : `<a data-act="open" data-path="${esc(i.path)}">${esc(tilde(i.path))}</a>`}</div></div>
+      <div class="size num" style="color:var(--ink-soft)">${i.gone ? "" : fmt(i.size)}</div>
+      <div class="delta num ${i.delta > 0 ? "up" : "down"}">${i.delta > 0 ? "+" : "−"}${fmt(Math.abs(i.delta))}</div>
+      <div class="acts">${i.gone ? "" : `<button class="icon" title="Show in Finder" aria-label="Show in Finder" data-act="reveal" data-path="${esc(i.path)}">${ICON.reveal}</button>`}</div>
+    </div>`;
+  const sect = (title, sub, list) => list.length ? `<div class="group-title"><h2>${title}</h2><span>${sub}</span></div><div class="card list changes">${list.map(row).join("")}</div>` : "";
+  el.innerHTML = `
+    <div class="summary"><div>
+      <div class="big num">${d >= 0 ? "+" : "−"}${fmt(Math.abs(d))}</div>
+      <p>since your last scan of ${esc(tilde(rootPath))} ${since(c.since)} (${esc(when)}).${Math.abs(c.errors - c.errorsBefore) > 1000 ? " macOS let this scan see a different number of protected folders, so some changes may only be access changes." : ""}</p>
+    </div></div>
+    ${sect("Grew", "the folders behind the growth", c.grew)}
+    ${sect("Shrank", "including what you cleaned", c.shrank)}
+    ${!c.grew.length && !c.shrank.length ? `<div class="card"><div class="empty">No folder changed by more than 200 MB.</div></div>` : ""}`;
 }
 
 // ---------------------------------------------------------------- explore (treemap)
@@ -589,6 +663,8 @@ async function loadFiles() {
 
 poll();
 setInterval(() => { if (loaded) api("/api/status").then(s => showDisk(s.disk)).catch(() => {}); }, 10000);
+// On the welcome screen, notice a scan started elsewhere (another tab, the app's menu).
+setInterval(() => { if (!$("#welcome").hidden) poll().catch(() => {}); }, 3000);
 </script>
 </body>
 </html>

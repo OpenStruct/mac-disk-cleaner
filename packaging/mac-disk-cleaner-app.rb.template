@@ -1,0 +1,27 @@
+cask "mac-disk-cleaner-app" do
+  version "__VERSION__"
+  sha256 "__SHA256__"
+
+  url "https://github.com/OpenStruct/mac-disk-cleaner/releases/download/v#{version}/Mac-Disk-Cleaner.dmg"
+  name "Mac Disk Cleaner"
+  desc "Find and safely delete caches, unused apps and other space hogs"
+  homepage "https://openstruct.github.io/mac-disk-cleaner/"
+
+  livecheck do
+    url :url
+    strategy :github_latest
+  end
+
+  depends_on macos: :ventura
+
+  app "Mac Disk Cleaner.app"
+
+  zap trash: [
+    "~/Library/Application Support/Mac Disk Cleaner",
+    "~/Library/Caches/com.cradx.macdiskcleaner",
+    "~/Library/HTTPStorages/com.cradx.macdiskcleaner",
+    "~/Library/Preferences/com.cradx.macdiskcleaner.plist",
+    "~/Library/Saved Application State/com.cradx.macdiskcleaner.savedState",
+    "~/Library/WebKit/com.cradx.macdiskcleaner",
+  ]
+end

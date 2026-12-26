@@ -1,0 +1,176 @@
+name: Release
+
+# Push a tag like v1.2.0 to test, build the Mac app, and publish a release.
+#
+# Secrets (all optional; without the Developer ID ones the app is ad-hoc signed and
+# users have to approve it once in System Settings):
+#   DEVELOPER_ID_P12           base64 of a "Developer ID Application" certificate + key (.p12)
+#   DEVELOPER_ID_P12_PASSWORD  password of that .p12
+#   APPLE_ID                   Apple ID email used for notarization
+#   APPLE_APP_PASSWORD         app-specific password for that Apple ID
+#   TAP_TOKEN                  token with push access to OpenStruct/homebrew-tap (updates formula + cask)
+# Variable (optional): APPLE_TEAM_ID, defaults to YU4BNLHX28.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-15-intel  # arm64 runners are capacity-constrained; the app is built universal anyway
+    env:
+      APP: app/build/Build/Products/Release/Mac Disk Cleaner.app
+      DMG: Mac-Disk-Cleaner.dmg
+      HAS_NOTARY: ${{ secrets.APPLE_ID != '' }}
+      HAS_TAP: ${{ secrets.TAP_TOKEN != '' }}
+      TEAM_ID: ${{ vars.APPLE_TEAM_ID || 'YU4BNLHX28' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=$((100 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
+          grep -q "__version__ = \"$VERSION\"" diskclean.py || { echo "::error::diskclean.py __version__ is not $VERSION"; exit 1; }
+
+      - name: Test the cleaner (system Python, as users run it)
+        run: |
+          /usr/bin/python3 --version
+          /usr/bin/python3 -m unittest -v test_diskclean
+
+      - name: Generate project
+        working-directory: app
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Import Developer ID certificate
+        env:
+          DEVELOPER_ID_P12: ${{ secrets.DEVELOPER_ID_P12 }}
+          DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+        run: |
+          if [ -z "$DEVELOPER_ID_P12" ]; then
+            echo "No Developer ID certificate: building ad-hoc signed."
+            echo "SIGN_IDENTITY=-" >> "$GITHUB_ENV"
+            echo "SIGNED=0" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          KC="$RUNNER_TEMP/release.keychain-db"
+          KC_PW="$(uuidgen)"
+          security create-keychain -p "$KC_PW" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KC_PW" "$KC"
+          echo "$DEVELOPER_ID_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$DEVELOPER_ID_P12_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PW" "$KC"
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          echo "SIGN_IDENTITY=Developer ID Application" >> "$GITHUB_ENV"
+          echo "SIGNED=1" >> "$GITHUB_ENV"
+
+      - name: Build
+        working-directory: app
+        run: |
+          xcodebuild build -project MacDiskCleaner.xcodeproj -scheme MacDiskCleaner -configuration Release \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="$SIGN_IDENTITY" DEVELOPMENT_TEAM="$TEAM_ID" \
+            ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
+            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" | tail -5
+          test "${PIPESTATUS[0]}" -eq 0
+
+      - name: Check the app
+        run: |
+          bin="$APP/Contents/MacOS/Mac Disk Cleaner"
+          archs=$(lipo -archs "$bin"); echo "archs: $archs"
+          case "$archs" in *arm64*x86_64*|*x86_64*arm64*) ;; *) echo "::error::app is not universal ($archs)"; exit 1;; esac
+          cmp diskclean.py "$APP/Contents/Resources/cleaner/diskclean.py"
+          cmp index.html "$APP/Contents/Resources/cleaner/index.html"
+          test -f "$APP/Contents/Resources/cleaner/static/MonaSans.woff2"
+          # The bundled cleaner starts in app mode and serves the UI.
+          /usr/bin/python3 -B "$APP/Contents/Resources/cleaner/diskclean.py" --app --port 0 --no-scan --no-history \
+            < <(sleep 30) > ready.txt &
+          for i in $(seq 1 20); do grep -q MDC_READY ready.txt && break; sleep 0.5; done
+          url=$(awk '/MDC_READY/ {print $2}' ready.txt)
+          curl -fsS "$url" | grep -q "const APP = true"
+
+      - name: Sign for distribution
+        if: env.SIGNED == '1'
+        run: |
+          codesign --force --options runtime --timestamp -s "$SIGN_IDENTITY" \
+            --entitlements app/MacDiskCleaner/MacDiskCleaner.entitlements "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+
+      - name: Notarize app
+        if: env.SIGNED == '1' && env.HAS_NOTARY == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          ditto -c -k --keepParent "$APP" "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" --apple-id "$APPLE_ID" \
+            --password "$APPLE_APP_PASSWORD" --team-id "$TEAM_ID" --wait
+          xcrun stapler staple "$APP"
+
+      - name: Package
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          mkdir -p dist dmgroot
+          cp -R "$APP" dmgroot/
+          ln -s /Applications dmgroot/Applications
+          hdiutil create -volname "Mac Disk Cleaner" -srcfolder dmgroot -ov -format UDZO "dist/$DMG"
+          if [ "$SIGNED" = "1" ]; then
+            codesign --force --timestamp -s "$SIGN_IDENTITY" "dist/$DMG"
+            if [ -n "$APPLE_ID" ]; then
+              xcrun notarytool submit "dist/$DMG" --apple-id "$APPLE_ID" \
+                --password "$APPLE_APP_PASSWORD" --team-id "$TEAM_ID" --wait
+              xcrun stapler staple "dist/$DMG"
+            fi
+          fi
+          ditto -c -k --keepParent "$APP" "dist/Mac-Disk-Cleaner-$VERSION.zip"
+          shasum -a 256 "dist/$DMG" | awk '{print $1}' > "dist/$DMG.sha256"
+          echo "DMG_SHA=$(cat "dist/$DMG.sha256")" >> "$GITHUB_ENV"
+
+      - name: Release notes
+        run: |
+          awk -v v="$VERSION" '
+            /^## / { if (found) exit; if (index($0, v)) { found=1; next } }
+            found { print }' CHANGELOG.md > notes.md
+          [ -s notes.md ] || echo "Mac Disk Cleaner $VERSION" > notes.md
+          printf '\n**Install:** download **%s**, open it and drag Mac Disk Cleaner to Applications. Or keep using the command line: `brew install openstruct/tap/mac-disk-cleaner`.\n' "$DMG" >> notes.md
+          if [ "$SIGNED" != "1" ]; then
+            printf '\n**First launch:** this build is not notarized yet. If macOS says it can’t verify the developer, open System Settings → Privacy & Security and choose **Open Anyway** (once).\n' >> notes.md
+          fi
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "dist/$DMG" "dist/Mac-Disk-Cleaner-$VERSION.zip" "dist/$DMG.sha256" \
+            --title "Mac Disk Cleaner $VERSION" --notes-file notes.md
+
+      - name: Update Homebrew formula and cask
+        if: env.HAS_TAP == 'true'
+        env:
+          TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
+        run: |
+          SRC_SHA=$(curl -fsSL "https://github.com/OpenStruct/mac-disk-cleaner/archive/refs/tags/$GITHUB_REF_NAME.tar.gz" | shasum -a 256 | awk '{print $1}')
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/OpenStruct/homebrew-tap.git" tap
+          mkdir -p tap/Casks
+          sed -e "s/__VERSION__/$VERSION/g" -e "s/__SHA256__/$SRC_SHA/" packaging/mac-disk-cleaner.rb.template > tap/Formula/mac-disk-cleaner.rb
+          sed -e "s/__VERSION__/$VERSION/g" -e "s/__SHA256__/$DMG_SHA/" packaging/mac-disk-cleaner-app.rb.template > tap/Casks/mac-disk-cleaner-app.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Formula/mac-disk-cleaner.rb Casks/mac-disk-cleaner-app.rb
+          git commit -m "mac-disk-cleaner $VERSION"
+          git push

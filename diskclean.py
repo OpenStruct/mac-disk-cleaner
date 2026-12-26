@@ -10,18 +10,22 @@ mutating request needs a per-run token, so other websites cannot drive it.
 import argparse
 import json
 import os
+import plistlib
+import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 HOME = os.path.expanduser("~")
 HERE = Path(__file__).resolve().parent
@@ -32,6 +36,16 @@ MAX_KEEP_DIRS = 300
 MIN_KEEP_FILE = 500_000
 MAX_KEEP_FILES = 200
 MIN_SUGGEST = 50_000_000      # don't bother suggesting anything below 50 MB
+DAY = 86400
+UNUSED_APP_DAYS = 90          # apps not opened for this long are listed
+OLD_DOWNLOAD_DAYS = 90        # big downloads untouched for this long are listed
+INSTALLER_AGE_DAYS = 14       # installers older than this are listed
+BIG_DOWNLOAD = 200_000_000
+INSTALLER_EXT = {".dmg", ".pkg", ".mpkg", ".iso", ".xip", ".ipa", ".ipsw"}
+APP_DIRS = ["/Applications", os.path.join(HOME, "Applications")]
+SELF_BUNDLE_ID = "com.cradx.macdiskcleaner"
+APP_MODE = False              # set by --app when running inside Mac Disk Cleaner.app
+HISTORY = True                # remember scan sizes to show what grew (--no-history turns it off)
 
 sys.setrecursionlimit(20000)
 
@@ -274,7 +288,45 @@ KNOWN_LOCATIONS = [
     (H(".cache/huggingface"), "Hugging Face models cache", "caution", "Downloaded ML models. Re-downloaded on use, but they are large.", "delete", None),
     (H(".lmstudio/models"), "LM Studio models", "caution", "Local LLM models you downloaded. Delete the ones you no longer use from LM Studio's My Models tab.", "delete", None),
     (H("Library/Android/sdk/system-images"), "Android emulator system images", "caution", "Emulator OS images. Remove old API levels in Android Studio → SDK Manager.", "delete", None),
+    # more developer caches (1.1)
+    (H("Library/Caches/Homebrew"), "Homebrew downloads", "safe", "Bottles and source archives Homebrew already installed.", "command", "brew cleanup --prune=all"),
+    (H("Library/Caches/Yarn"), "Yarn cache", "safe", "Downloaded packages. Yarn re-downloads as needed.", "command", "yarn cache clean"),
+    (H("Library/pnpm/store"), "pnpm store", "safe", "Packages shared by your pnpm projects. Pruning removes the ones no project uses.", "command", "pnpm store prune"),
+    (H(".bun/install/cache"), "Bun package cache", "safe", "Downloaded packages. Bun re-downloads as needed.", "delete", None),
+    (H(".cargo/registry"), "Cargo registry cache", "safe", "Downloaded Rust crates. Re-downloaded by `cargo build`.", "delete", None),
+    (H(".cargo/git"), "Cargo git checkouts", "safe", "Git dependencies fetched by Cargo. Re-fetched by `cargo build`.", "delete", None),
+    (H(".m2/repository"), "Maven repository", "safe", "Downloaded Java dependencies. Maven and Gradle re-download them.", "delete", None),
+    (H(".nuget/packages"), "NuGet packages", "safe", "Downloaded .NET packages. Restored by `dotnet restore`.", "delete", None),
+    (H("Library/Caches/CocoaPods"), "CocoaPods cache", "safe", "Downloaded pods.", "command", "pod cache clean --all"),
+    (H(".cocoapods/repos"), "CocoaPods spec repos", "safe", "Old clones of the CocoaPods spec repo. Current CocoaPods uses the CDN instead.", "delete", None),
+    (H("miniconda3/pkgs"), "Conda package cache", "safe", "Downloaded conda packages. Your environments keep working.", "command", "conda clean --all"),
+    (H("anaconda3/pkgs"), "Conda package cache", "safe", "Downloaded conda packages. Your environments keep working.", "command", "conda clean --all"),
+    (H("miniforge3/pkgs"), "Conda package cache", "safe", "Downloaded conda packages. Your environments keep working.", "command", "conda clean --all"),
+    (H("opt/miniconda3/pkgs"), "Conda package cache", "safe", "Downloaded conda packages. Your environments keep working.", "command", "conda clean --all"),
+    (H(".cache/uv"), "uv cache", "safe", "Downloaded Python packages.", "command", "uv cache clean"),
+    (H("Library/Caches/ms-playwright"), "Playwright browsers", "safe", "Browsers downloaded for tests. Get them back with `npx playwright install`.", "delete", None),
+    (H(".cache/puppeteer"), "Puppeteer browsers", "safe", "Chrome builds downloaded by Puppeteer. Re-downloaded on next install.", "delete", None),
+    (H("Library/Caches/JetBrains"), "JetBrains IDE caches", "safe", "Indexes and caches for IntelliJ, Android Studio, PyCharm… Rebuilt when you open a project.", "delete", None),
+    (H("Library/Developer/Xcode/watchOS DeviceSupport"), "Xcode watchOS DeviceSupport", "safe", "Debug symbols for Apple Watch versions you've connected. Re-copied when needed.", "delete", None),
+    (H("Library/Developer/Xcode/tvOS DeviceSupport"), "Xcode tvOS DeviceSupport", "safe", "Debug symbols for Apple TV versions you've connected. Re-copied when needed.", "delete", None),
+    (H("Library/Developer/Xcode/visionOS DeviceSupport"), "Xcode visionOS DeviceSupport", "safe", "Debug symbols for Vision Pro versions you've connected. Re-copied when needed.", "delete", None),
+    (H("Library/Developer/Xcode/UserData/Previews"), "SwiftUI preview simulators", "safe", "Devices Xcode creates for SwiftUI previews. Recreated on the next preview.", "delete", None),
+    (H("Library/Developer/CoreSimulator/Caches"), "Simulator caches", "safe", "Dyld and runtime caches for the iOS Simulator. Rebuilt on next launch.", "delete", None),
+    (H(".android/avd"), "Android emulators", "caution", "Emulator devices and their data. Delete the ones you don't use in Android Studio → Device Manager.", "delete", None),
+    (H(".nvm/versions/node"), "Node.js versions (nvm)", "caution", "Every Node version you installed with nvm. Remove old ones with `nvm uninstall <version>`.", "delete", None),
+    (H(".rustup/toolchains"), "Rust toolchains", "caution", "Installed Rust toolchains. Remove old ones with `rustup toolchain uninstall <name>`.", "delete", None),
+    (H(".ollama/models"), "Ollama models", "caution", "Local LLM models. Remove the ones you don't use with `ollama rm <model>`.", "delete", None),
     (H(".Trash"), "Trash", "safe", "Files already in the Trash still take space until it's emptied.", "empty_trash", None),
+]
+
+# Shown under "System data": things macOS keeps that people rarely know about.
+SYSTEM_LOCATIONS = [
+    (H("Library/iTunes/iPhone Software Updates"), "iPhone software updates", "safe",
+     "iOS installer files (.ipsw) Finder downloaded to update or restore an iPhone. Downloaded again when needed.", "delete", None),
+    (H("Library/iTunes/iPad Software Updates"), "iPad software updates", "safe",
+     "iPadOS installer files (.ipsw) Finder downloaded to update or restore an iPad. Downloaded again when needed.", "delete", None),
+    (H("Library/Containers/com.apple.mail/Data/Library/Mail Downloads"), "Mail attachments you opened", "caution",
+     "Copies Mail saved when you opened an attachment. The originals stay in your mail.", "delete", None),
 ]
 
 PER_CHILD = [  # every large child of these folders is offered separately
@@ -282,8 +334,281 @@ PER_CHILD = [  # every large child of these folders is offered separately
 ]
 
 
-def build_suggestions(scan):
+def du_size(path):
+    try:
+        r = subprocess.run(["du", "-sk", path], capture_output=True, text=True, timeout=120)
+        return int(r.stdout.split()[0]) * 1024
+    except Exception:
+        return None
+
+
+def run_out(argv, timeout=60):
+    """stdout of a command, or None if it failed."""
+    try:
+        r = subprocess.run(argv, capture_output=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def parse_md_date(value):
+    """Spotlight dates look like '2026-12-25 17:04:32 +0000'."""
+    try:
+        return datetime.strptime(value, "%Y-%m-%d %H:%M:%S %z").timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def spotlight(paths, names):
+    """Spotlight attributes for many paths in a few mdls calls: one dict per path, None where unset."""
+    out = []
+    for i in range(0, len(paths), 100):
+        chunk = paths[i:i + 100]
+        argv = ["mdls", "-raw"] + [a for n in names for a in ("-name", n)] + chunk
+        raw = run_out(argv, 120)
+        vals = raw.decode("utf-8", "replace").split("\0") if raw is not None else []
+        if len(vals) != len(chunk) * len(names):
+            vals = ["(null)"] * (len(chunk) * len(names))
+        for j in range(len(chunk)):
+            row = vals[j * len(names):(j + 1) * len(names)]
+            out.append({n: (None if v == "(null)" else v) for n, v in zip(names, row)})
+    return out
+
+
+def ago(ts, now=None):
+    days = int(((now or time.time()) - ts) // DAY)
+    if days < 1:
+        return "today"
+    if days < 2:
+        return "yesterday"
+    if days < 45:
+        return f"{days} days ago"
+    months = round(days / 30.44)
+    if months <= 1:
+        return "a month ago"
+    if months < 12:
+        return f"{months} months ago"
+    if months < 24:
+        return "over a year ago"
+    return f"{int(days / 365.25)} years ago"
+
+
+def bundle_info(app):
+    """(bundle id, name) from an app's Info.plist, or (None, None)."""
+    try:
+        with open(os.path.join(app, "Contents", "Info.plist"), "rb") as f:
+            pl = plistlib.load(f)
+    except Exception:
+        return None, None
+    bid = pl.get("CFBundleIdentifier")
+    name = pl.get("CFBundleDisplayName") or pl.get("CFBundleName") or os.path.basename(app)[:-4]
+    return (bid if isinstance(bid, str) else None), (name if isinstance(name, str) else None)
+
+
+def top_level_apps():
+    """Apps directly inside /Applications and ~/Applications (what people think of as installed)."""
+    out = []
+    for base in APP_DIRS:
+        try:
+            with os.scandir(base) as it:
+                for e in it:
+                    if e.name.endswith(".app") and e.is_dir(follow_symlinks=False):
+                        out.append(e.path)
+        except OSError:
+            pass
+    return out
+
+
+def installed_ids():
+    """Lower-cased bundle ids (and launch-agent labels) of everything installed, for leftover detection."""
+    apps = set(top_level_apps())
+    for base in APP_DIRS + ["/System/Applications"]:
+        try:
+            with os.scandir(base) as it:       # one level of folders, e.g. Utilities, Adobe…
+                for e in it:
+                    if e.is_dir(follow_symlinks=False) and not e.name.endswith(".app"):
+                        with os.scandir(e.path) as sub:
+                            apps.update(x.path for x in sub if x.name.endswith(".app"))
+        except OSError:
+            pass
+    raw = run_out(["mdfind", "-0", "kMDItemContentType == 'com.apple.application-bundle'"], 60)
+    if raw:
+        apps.update(p for p in raw.decode("utf-8", "replace").split("\0") if p)
+    ids = set()
+    for a in apps:
+        bid, _ = bundle_info(a)
+        if bid:
+            ids.add(bid.lower())
+    for base in [H("Library/LaunchAgents"), "/Library/LaunchAgents", "/Library/LaunchDaemons", "/Library/PrivilegedHelperTools"]:
+        try:
+            ids.update(n.lower().rsplit(".plist", 1)[0] for n in os.listdir(base))
+        except OSError:
+            pass
+    return ids
+
+
+BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9-]+(\.[A-Za-z0-9_-]+){2,}$")
+
+
+def vendor(bid):
+    return ".".join(bid.lower().split(".")[:2])
+
+
+def leftover_folders(scan, ids):
+    """(path, size, location) of app-data folders named after a bundle id that nothing installed shares.
+
+    Conservative on purpose: a folder is only listed when no installed app or helper from the
+    same vendor (the first two parts of the id, like com.google) exists."""
+    vendors = {vendor(i) for i in ids}
+    out = []
+    for rel, where in [("Library/Containers", "app container"), ("Library/Application Support", "app data")]:
+        node, _ = scan.find(H(rel))
+        if node is None:
+            continue
+        for d in node.dirs:
+            low = d.name.lower()
+            if not BUNDLE_ID_RE.match(d.name) or low.startswith(("com.apple.", "group.", "systemgroup.")):
+                continue
+            if low in ids or vendor(low) in vendors or low == SELF_BUNDLE_ID:
+                continue
+            if d.size >= MIN_SUGGEST:
+                out.append((d.path, d.size, where))
+    return out
+
+
+def app_data_size(scan, bid, name):
+    total = 0
+    for p in {H("Library/Containers", bid), H("Library/Application Support", bid),
+              H("Library/Application Support", name), H("Library/Caches", bid)}:
+        node, _ = scan.find(p)
+        if node is not None:
+            total += node.size
+    return total
+
+
+def unused_apps(scan, now=None, meta=None):
+    """Big apps in /Applications that Spotlight says haven't been opened for UNUSED_APP_DAYS."""
+    now = now or time.time()
+    apps = [a for a in top_level_apps() if is_trashable_app(a)]
+    info = (meta or spotlight)(apps, ["kMDItemLastUsedDate", "kMDItemPhysicalSize"])
+    out = []
+    for app, md in zip(apps, info):
+        last = parse_md_date(md.get("kMDItemLastUsedDate"))
+        if last is None or now - last < UNUSED_APP_DAYS * DAY:
+            continue    # never recorded (Spotlight off, or background app) or used recently
+        try:
+            size = int(md.get("kMDItemPhysicalSize") or 0) or du_size(app)
+        except ValueError:
+            size = du_size(app)
+        bid, name = bundle_info(app)
+        data = app_data_size(scan, bid, name) if bid else 0
+        out.append((app, size, name, last, data))
+    return out
+
+
+def download_candidates(now=None, meta=None):
+    """Installers and big files in ~/Downloads that look forgotten: (path, size, kind, detail)."""
+    now = now or time.time()
+    base = H("Downloads")
+    found = []
+
+    def consider(e):
+        try:
+            st = e.stat(follow_symlinks=False)
+        except OSError:
+            return
+        if not stat.S_ISREG(st.st_mode):
+            return
+        size = disk_bytes(st)
+        ext = os.path.splitext(e.name)[1].lower()
+        if (ext in INSTALLER_EXT and size >= MIN_SUGGEST) or size >= BIG_DOWNLOAD:
+            found.append((e.path, size, ext in INSTALLER_EXT, st))
+
+    try:
+        with os.scandir(base) as it:
+            for e in it:
+                if e.is_dir(follow_symlinks=False) and not e.name.endswith(".app"):
+                    try:
+                        with os.scandir(e.path) as sub:
+                            for x in sub:
+                                consider(x)
+                    except OSError:
+                        pass
+                else:
+                    consider(e)
+    except OSError:
+        return []
+    info = (meta or spotlight)([f[0] for f in found], ["kMDItemLastUsedDate", "kMDItemDateAdded"])
+    out = []
+    for (path, size, installer, st), md in zip(found, info):
+        added = parse_md_date(md.get("kMDItemDateAdded")) or getattr(st, "st_birthtime", st.st_mtime)
+        used = parse_md_date(md.get("kMDItemLastUsedDate"))
+        opened = f"last opened {ago(used, now)}" if used else "never opened"
+        if installer:
+            if now - added >= INSTALLER_AGE_DAYS * DAY:
+                out.append((path, size, "installer", f"Downloaded {ago(added, now)}, {opened}."))
+        elif now - max(added, used or 0, st.st_mtime) >= OLD_DOWNLOAD_DAYS * DAY:
+            out.append((path, size, "file", f"Downloaded {ago(added, now)}, {opened}."))
+    return out
+
+
+SNAP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-\d{6}$")
+
+
+def parse_snapshot_dates(text):
+    return [line.strip() for line in text.splitlines() if SNAP_RE.match(line.strip())]
+
+
+def tm_snapshot_dates():
+    out = run_out(["tmutil", "listlocalsnapshotdates", "/"], 60)
+    return parse_snapshot_dates(out.decode("utf-8", "replace")) if out else []
+
+
+def device_backups(notes):
+    """(path, device name, last backup timestamp) for each iPhone/iPad backup Finder made."""
+    base = H("Library/Application Support/MobileSync/Backup")
+    out = []
+    try:
+        entries = [e for e in os.scandir(base) if e.is_dir(follow_symlinks=False)]
+    except FileNotFoundError:
+        return out
+    except OSError:
+        notes.append("iPhone and iPad backups weren't checked: macOS protects them. "
+                     "Give " + ("Mac Disk Cleaner" if APP_MODE else "your terminal app") +
+                     " Full Disk Access in System Settings → Privacy & Security to include them.")
+        return out
+    for e in entries:
+        name, when = "iPhone or iPad", None
+        try:
+            with open(os.path.join(e.path, "Info.plist"), "rb") as f:
+                pl = plistlib.load(f)
+            name = pl.get("Device Name") or pl.get("Display Name") or name
+            d = pl.get("Last Backup Date")
+            when = d.timestamp() if isinstance(d, datetime) else None
+        except Exception:
+            pass
+        out.append((e.path, str(name), when))
+    return out
+
+
+def macos_installers():
+    out = []
+    for base in APP_DIRS:
+        try:
+            with os.scandir(base) as it:
+                out += [e.path for e in it if re.match(r"^Install macOS .+\.app$", e.name) and e.is_dir(follow_symlinks=False)]
+        except OSError:
+            pass
+    return out
+
+
+def build_suggestions(scan, notes=None, deep=None):
+    """Everything worth cleaning, largest first. deep: also check apps, downloads and system data
+    (default: when the scan covers the whole home folder)."""
     out = {}
+    notes = [] if notes is None else notes
+    if deep is None:
+        deep = os.path.realpath(scan.root) == os.path.realpath(HOME)
 
     def size_of(path):
         node, _ = scan.find(path)
@@ -291,19 +616,23 @@ def build_suggestions(scan):
             return node.size
         if not os.path.exists(path):
             return None
-        try:
-            r = subprocess.run(["du", "-sk", path], capture_output=True, text=True, timeout=120)
-            return int(r.stdout.split()[0]) * 1024
-        except Exception:
-            return None
+        return du_size(path)
 
-    def add(path, size, title, safety, why, action="delete", command=None):
-        if size is None or size < MIN_SUGGEST:
+    def add(path, size, title, safety, why, action="delete", command=None, **extra):
+        if action != "run" and (size is None or size < MIN_SUGGEST):
             return
-        if action == "delete" and not is_deletable(path)[0]:
+        if action == "delete" and not is_deletable(path, "trash" if extra.get("trashOnly") else "delete")[0]:
             return
-        out[path] = {"path": path, "size": size, "title": title, "safety": safety, "why": why,
-                     "action": action, "command": command}
+        item = {"path": path, "size": size, "title": title, "safety": safety, "why": why,
+                "action": action, "command": command}
+        item.update(extra)
+        out[path] = item
+
+    def guarded(label, fn):
+        try:
+            fn()
+        except Exception as e:  # one failing check must never hide the others
+            notes.append(f"{label} couldn't be checked ({e.__class__.__name__}).")
 
     for path, (kind, size) in scan.candidates.items():
         title, safety, why = KIND_INFO[kind]
@@ -324,15 +653,67 @@ def build_suggestions(scan):
             if d.path not in out:
                 add(d.path, d.size, f"{title}: {d.name}", safety, why)
 
-    # Drop suggestions nested inside another suggestion.
-    paths = sorted(out)
-    result = []
-    for p in paths:
-        if any(p.startswith(q + os.sep) for q in paths if q != p):
-            continue
-        result.append(out[p])
-    result.sort(key=lambda s: s["size"], reverse=True)
+    if deep:
+        def system():
+            for path, title, safety, why, action, command in SYSTEM_LOCATIONS:
+                if path not in out:
+                    add(path, size_of(path), title, safety, why, action, command, group="system")
+            dates = tm_snapshot_dates()
+            if dates:
+                add("tmutil:snapshots", None, f"Time Machine local snapshots ({len(dates)})", "safe",
+                    "Hourly snapshots macOS keeps on this disk while your backup disk is away. They count as "
+                    "System Data and are only removed when space runs very low. Deleting them frees that space now; "
+                    "your backups on the Time Machine disk are not touched.",
+                    "run", None, group="system", runId="tm_snapshots", where="Macintosh HD",
+                    detail=f"Oldest from {dates[0][:10]}, newest from {dates[-1][:10]}.")
+            for path, name, when in device_backups(notes):
+                add(path, size_of(path), f"Device backup: {name}", "caution",
+                    "A full local backup Finder made of this device. Delete it if the device is backed up to iCloud, "
+                    "or if you no longer have it.", group="system",
+                    detail=f"Last backed up {ago(when)}." if when else None)
+            for path in macos_installers():
+                add(path, size_of(path), os.path.basename(path)[:-4], "caution",
+                    "A full macOS installer left in Applications. You can download it again from the App Store.",
+                    group="system", trashOnly=True)
+
+        def leftovers():
+            for path, size, where in leftover_folders(scan, installed_ids()):
+                if path not in out:
+                    add(path, size, f"Leftover {where}: {os.path.basename(path)}", "caution",
+                        "Belongs to an app that is no longer installed. Check the name first: if you still use "
+                        "something from this developer outside Applications, keep it.", group="leftovers")
+
+        def apps():
+            for path, size, name, last, data in unused_apps(scan):
+                extra = f" It also keeps {fmt_size(data)} of data in your Library." if data >= MIN_SUGGEST else ""
+                add(path, size, name or os.path.basename(path), "caution",
+                    "You haven't opened this app in a while. Moving it to the Trash removes the app; "
+                    "you can download it again later.", group="apps", trashOnly=True,
+                    detail=f"Last opened {ago(last)}.{extra}")
+
+        def downloads():
+            for path, size, kind, detail in download_candidates():
+                add(path, size, os.path.basename(path), "caution",
+                    "An installer you've probably already used. Delete it if the app is installed." if kind == "installer"
+                    else "A big file sitting in Downloads that hasn't been touched for months.",
+                    group="downloads", detail=detail)
+
+        for label, fn in [("System data", system), ("Leftovers from deleted apps", leftovers),
+                          ("Apps", apps), ("Downloads", downloads)]:
+            guarded(label, fn)
+
+    # Drop suggestions nested inside another removable suggestion (a command-only parent keeps its children).
+    removable = sorted(p for p, s in out.items() if s["action"] == "delete")
+    result = [s for p, s in out.items() if not any(p.startswith(q + os.sep) for q in removable if q != p)]
+    result.sort(key=lambda s: s["size"] or 0, reverse=True)
     return result
+
+
+def fmt_size(b):
+    for unit in ["B", "KB", "MB", "GB", "TB"]:
+        if b < 1000 or unit == "TB":
+            return f"{b:.0f} {unit}" if unit == "B" or b >= 10 else f"{b:.1f} {unit}"
+        b /= 1000
 
 
 # --------------------------------------------------------------------------- safety
@@ -350,8 +731,29 @@ NEVER_INSIDE = [H(p) for p in [
 ]]
 
 
-def is_deletable(path):
-    """(ok, reason). Only paths strictly inside the home folder, never core folders."""
+SF_RESTRICTED = getattr(stat, "SF_RESTRICTED", 0x00080000)   # the constant only exists from Python 3.13
+
+
+def is_trashable_app(p):
+    """An app bundle directly inside /Applications or ~/Applications that macOS doesn't protect."""
+    if not p.endswith(".app") or os.path.islink(p) or not os.path.isdir(p):
+        return False
+    if os.path.realpath(os.path.dirname(p)) not in {os.path.realpath(d) for d in APP_DIRS}:
+        return False
+    try:
+        if os.lstat(p).st_flags & SF_RESTRICTED:     # System Integrity Protection (Safari, …)
+            return False
+    except (OSError, AttributeError):
+        return False
+    bid, _ = bundle_info(p)
+    return bid is not None and bid != SELF_BUNDLE_ID
+
+
+def is_deletable(path, mode="delete"):
+    """(ok, reason). Only paths strictly inside the home folder, never core folders.
+
+    The one exception: with mode "trash", an app bundle directly inside /Applications may be moved
+    to the Trash (unused apps, old macOS installers). Apps are never deleted permanently."""
     if not isinstance(path, str) or not path or "\0" in path:
         return False, "invalid path"
     p = os.path.normpath(os.path.abspath(path))
@@ -360,6 +762,8 @@ def is_deletable(path):
     parent_real = os.path.realpath(os.path.dirname(p))
     home_real = os.path.realpath(HOME)
     if not (parent_real == home_real or parent_real.startswith(home_real + os.sep)):
+        if is_trashable_app(p):
+            return (True, "") if mode == "trash" else (False, "apps can only be moved to the Trash")
         return False, "only items inside your home folder can be removed"
     if p in PROTECTED or os.path.join(parent_real, os.path.basename(p)) in PROTECTED:
         return False, "this is a core folder; remove items inside it instead"
@@ -417,6 +821,29 @@ def empty_trash():
         delete_forever(e.path)
 
 
+def delete_tm_snapshots():
+    """Delete every local Time Machine snapshot, asking for an administrator password if macOS needs one."""
+    failed = []
+    for d in tm_snapshot_dates():
+        r = subprocess.run(["tmutil", "deletelocalsnapshots", d], capture_output=True, text=True, timeout=600)
+        if r.returncode != 0:
+            failed.append(d)
+    if failed:
+        # Dates match SNAP_RE (digits and dashes only), so they are safe inside the shell string.
+        script = "; ".join(f"/usr/bin/tmutil deletelocalsnapshots {d}" for d in failed if SNAP_RE.match(d))
+        r = subprocess.run(["osascript", "-e", f'do shell script "{script}" with administrator privileges'],
+                           capture_output=True, text=True, timeout=1200)
+        if r.returncode != 0:
+            raise OSError("macOS didn't allow deleting the snapshots" +
+                          (" (cancelled)" if "-128" in r.stderr else f": {r.stderr.strip()}"))
+    left = tm_snapshot_dates()
+    if left:
+        raise OSError(f"{len(left)} snapshots are still there. A backup may be running; try again after it finishes.")
+
+
+RUN_ACTIONS = {"tm_snapshots": delete_tm_snapshots}
+
+
 def disk_info():
     st = os.statvfs(HOME)
     total = st.f_blocks * st.f_frsize
@@ -426,18 +853,108 @@ def disk_info():
 
 # --------------------------------------------------------------------------- HTTP
 
-STATE = {"scan": None, "suggestions": None, "busy": False}
+STATE = {"scan": None, "suggestions": None, "busy": False, "notes": [], "changes": None}
 STATE_LOCK = threading.Lock()
+
+
+# --------------------------------------------------------------------------- history ("what grew")
+
+def history_path():
+    return H("Library/Application Support/Mac Disk Cleaner/history.json")
+
+
+def snapshot_sizes(tree, min_size=20_000_000, max_depth=8):
+    """Folder sizes worth remembering, keyed by path relative to the scan root ("." is the root)."""
+    sizes, stack = {}, [(tree, 0)]
+    while stack:
+        node, depth = stack.pop()
+        sizes[os.path.relpath(node.path, tree.path)] = node.size
+        if depth < max_depth:
+            stack.extend((c, depth + 1) for c in node.dirs if c.size >= min_size)
+    return sizes
+
+
+def compare_sizes(prev, cur, min_delta=200_000_000, limit=15):
+    """The most specific folders that grew or shrank by at least min_delta between two snapshots."""
+    deltas = {p: s - prev.get(p, 0) for p, s in cur.items()}
+    for p, s in prev.items():
+        if p not in cur:
+            deltas[p] = -s
+    gone = lambda p: p in prev and p not in cur
+    big = {p: d for p, d in deltas.items() if abs(d) >= min_delta and p != "."}
+    explained = set()
+    for p, d in big.items():        # a parent is explained if one child accounts for most of its change
+        if gone(p) and gone(os.path.dirname(p) or "."):
+            explained.add(p)        # a deleted folder is reported as itself, not as its deepest subfolder
+            continue
+        a = os.path.dirname(p)
+        while True:
+            a = a or "."
+            pd = deltas.get(a, 0)
+            if pd and (d > 0) == (pd > 0) and abs(d) >= 0.6 * abs(pd) and not gone(a):
+                explained.add(a)
+            if a == ".":
+                break
+            a = os.path.dirname(a)
+    items = [{"rel": p, "delta": d, "size": cur.get(p, 0), "new": p not in prev, "gone": p not in cur}
+             for p, d in big.items() if p not in explained]
+    grew = sorted((i for i in items if i["delta"] > 0), key=lambda i: -i["delta"])[:limit]
+    shrank = sorted((i for i in items if i["delta"] < 0), key=lambda i: i["delta"])[:limit]
+    return grew, shrank
+
+
+def record_history(scan, now=None, min_size=20_000_000, min_delta=200_000_000):
+    """Compare this scan with the previous scan of the same folder, then remember this one."""
+    now = now or time.time()
+    path = history_path()
+    try:
+        with open(path) as f:
+            hist = json.load(f)
+        if not isinstance(hist, dict) or hist.get("version") != 1:
+            raise ValueError
+    except (OSError, ValueError):
+        hist = {"version": 1, "scans": {}}
+    cur = snapshot_sizes(scan.tree, min_size)
+    prev = hist["scans"].get(scan.root)
+    changes = {"first": prev is None}
+    if prev:
+        grew, shrank = compare_sizes(prev.get("sizes", {}), cur, min_delta)
+        join = lambda i: dict(i, path=os.path.normpath(os.path.join(scan.root, i["rel"])))
+        changes.update(since=prev.get("time"), totalBefore=prev.get("total", 0), total=scan.tree.size,
+                       grew=[join(i) for i in grew], shrank=[join(i) for i in shrank],
+                       errorsBefore=prev.get("errors", 0), errors=scan.errors)
+    hist["scans"][scan.root] = {"time": now, "total": scan.tree.size, "errors": scan.errors, "sizes": cur}
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(hist, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    return changes
 
 
 def start_scan(root):
     scan = Scan(root)
     STATE["scan"] = scan
     STATE["suggestions"] = None
+    STATE["notes"] = []
+    STATE["changes"] = None
 
     def work():
         scan.run()
-        STATE["suggestions"] = build_suggestions(scan)
+        notes = []
+        if HISTORY and scan.tree is not None:
+            try:
+                STATE["changes"] = record_history(scan)
+            except Exception:
+                STATE["changes"] = None
+        scan.current = "Checking apps, downloads and system data…"
+        sugs = build_suggestions(scan, notes)
+        STATE["notes"] = notes
+        STATE["suggestions"] = sugs
     threading.Thread(target=work, daemon=True).start()
 
 
@@ -480,7 +997,8 @@ class Handler(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         if u.path == "/":
             html = ((HERE / "index.html").read_text().replace("__TOKEN__", TOKEN)
-                    .replace("__HOME__", json.dumps(HOME)).replace("__VERSION__", __version__))
+                    .replace("__HOME__", json.dumps(HOME)).replace("__VERSION__", __version__)
+                    .replace("__APP__", "true" if APP_MODE else "false"))
             body = html.encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -498,7 +1016,7 @@ class Handler(BaseHTTPRequestHandler):
             if scan:
                 s = {"root": scan.root, "files": scan.files, "dirs": scan.dirs, "bytes": scan.bytes,
                      "errors": scan.errors, "current": scan.current, "done": STATE["suggestions"] is not None,
-                     "elapsed": (scan.finished or time.time()) - scan.started}
+                     "elapsed": (scan.finished or time.time()) - scan.started, "notes": STATE["notes"]}
             return self.send_json({"scan": s, "disk": disk_info()})
         if not scan or STATE["suggestions"] is None:
             return self.send_json({"error": "no finished scan"}, 409)
@@ -512,6 +1030,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(largest_files(scan.tree))
         if u.path == "/api/suggestions":
             return self.send_json(STATE["suggestions"])
+        if u.path == "/api/changes":
+            return self.send_json(STATE["changes"])
         self.send_json({"error": "not found"}, 404)
 
     def do_POST(self):
@@ -551,6 +1071,20 @@ class Handler(BaseHTTPRequestHandler):
                 STATE["suggestions"] = [s for s in STATE["suggestions"] if s["action"] != "empty_trash"]
             return self.send_json({"ok": True, "freed": disk_info()["free"] - before})
 
+        if u.path == "/api/run":
+            action = RUN_ACTIONS.get(data.get("id"))
+            if action is None:
+                return self.send_json({"error": "unknown action"}, 400)
+            if STATE["suggestions"] is None:
+                return self.send_json({"error": "wait for the scan to finish"}, 409)
+            before = disk_info()["free"]
+            try:
+                action()
+            except (OSError, subprocess.SubprocessError) as e:
+                return self.send_json({"error": str(e)}, 500)
+            STATE["suggestions"] = [s for s in STATE["suggestions"] if s.get("runId") != data.get("id")]
+            return self.send_json({"ok": True, "freed": disk_info()["free"] - before, "disk": disk_info()})
+
         if u.path == "/api/remove":
             mode = data.get("mode")
             paths = data.get("paths") or []
@@ -562,7 +1096,7 @@ class Handler(BaseHTTPRequestHandler):
             with STATE_LOCK:
                 results = []
                 for path in paths:
-                    ok, why = is_deletable(path)
+                    ok, why = is_deletable(path, mode)
                     if not ok:
                         results.append({"path": path, "ok": False, "error": why})
                         continue
@@ -598,20 +1132,37 @@ class Handler(BaseHTTPRequestHandler):
         return 0
 
 
+def watch_parent():
+    """In app mode the app holds our stdin open; when it closes (app quit or crashed), exit."""
+    try:
+        sys.stdin.buffer.read()
+    finally:
+        os._exit(0)
+
+
 def main():
+    global APP_MODE, HISTORY
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version=f"Mac Disk Cleaner {__version__}")
-    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--port", type=int, default=8765, help="port to listen on (0 picks a free one)")
     ap.add_argument("--no-open", action="store_true", help="don't open the browser")
     ap.add_argument("--no-scan", action="store_true", help="don't start scanning your home folder on launch")
+    ap.add_argument("--no-history", action="store_true", help="don't remember folder sizes between scans")
+    ap.add_argument("--app", action="store_true", help=argparse.SUPPRESS)  # used by Mac Disk Cleaner.app
     args = ap.parse_args()
+    APP_MODE = args.app
+    HISTORY = not args.no_history
 
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    url = f"http://127.0.0.1:{args.port}/"
-    print(f"Mac Disk Cleaner {__version__} running at {url}  (Ctrl+C to stop)")
+    url = f"http://127.0.0.1:{srv.server_address[1]}/"
+    if APP_MODE:
+        print(f"MDC_READY {url}", flush=True)
+        threading.Thread(target=watch_parent, daemon=True).start()
+    else:
+        print(f"Mac Disk Cleaner {__version__} running at {url}  (Ctrl+C to stop)")
     if not args.no_scan:
         start_scan(HOME)
-    if not args.no_open:
+    if not args.no_open and not APP_MODE:
         subprocess.Popen(["open", url])
     try:
         srv.serve_forever()

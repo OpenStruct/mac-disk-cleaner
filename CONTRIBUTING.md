@@ -1,10 +1,11 @@
 # Contributing
 
-Thanks for helping! The whole app is two files: `diskclean.py` (scanner + local server) and `index.html` (UI). No build step.
+Thanks for helping! The cleaner is two files: `diskclean.py` (scanner + local server) and `index.html` (UI). No build step. `app/` holds the SwiftUI wrapper that ships them as a Mac app (`brew install xcodegen`, then `cd app && xcodegen generate`).
 
 ```bash
 python3 diskclean.py --no-scan          # run locally
 python3 -m unittest -v test_diskclean   # tests use a throwaway fake $HOME
+/usr/bin/python3 -m unittest test_diskclean   # also on macOS's Python 3.9, which users run
 ```
 
 Good first contributions:

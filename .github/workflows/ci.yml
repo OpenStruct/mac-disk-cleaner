@@ -13,10 +13,24 @@ jobs:
           python-version: "3.12"
       - name: Unit tests
         run: python -m unittest -v test_diskclean
+      - name: Unit tests on the system Python (what the app and Homebrew use)
+        run: /usr/bin/python3 -m unittest test_diskclean
       - name: Server starts and serves the UI
         run: |
-          python diskclean.py --no-open --no-scan --port 8799 &
+          python diskclean.py --no-open --no-scan --no-history --port 8799 &
           sleep 2
           curl -fsS http://127.0.0.1:8799/ | grep -q "Mac Disk Cleaner"
           curl -fsS -o /dev/null http://127.0.0.1:8799/static/MonaSans.woff2
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8799/api/status)" = "403"
+  app:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the Mac app
+        working-directory: app
+        run: |
+          brew install xcodegen
+          xcodegen generate
+          xcodebuild build -project MacDiskCleaner.xcodeproj -scheme MacDiskCleaner -configuration Release \
+            -derivedDataPath build CODE_SIGN_IDENTITY=- | tail -5
+          test "${PIPESTATUS[0]}" -eq 0

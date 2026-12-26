@@ -1,0 +1,61 @@
+name: MacDiskCleaner
+options:
+  bundleIdPrefix: com.cradx
+  deploymentTarget:
+    macOS: "13.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MACOSX_DEPLOYMENT_TARGET: "13.0"
+    MARKETING_VERSION: "1.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ARCHS: "$(ARCHS_STANDARD)"
+    # Local builds sign with the Cradx Apple Development certificate. The release workflow
+    # overrides this with Developer ID, or ad-hoc ("-") when no certificate is configured.
+    DEVELOPMENT_TEAM: YU4BNLHX28
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "Apple Development"
+    ENABLE_HARDENED_RUNTIME: YES
+
+targets:
+  MacDiskCleaner:
+    type: application
+    platform: macOS
+    sources: [MacDiskCleaner]
+    settings:
+      base:
+        PRODUCT_NAME: Mac Disk Cleaner
+        PRODUCT_BUNDLE_IDENTIFIER: com.cradx.macdiskcleaner
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGN_ENTITLEMENTS: MacDiskCleaner/MacDiskCleaner.entitlements
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        COMBINE_HIDPI_IMAGES: YES
+    entitlements:
+      path: MacDiskCleaner/MacDiskCleaner.entitlements
+      properties:
+        # The bundled cleaner asks Finder to move items to the Trash and to empty it.
+        com.apple.security.automation.apple-events: true
+    info:
+      path: MacDiskCleaner/Info.plist
+      properties:
+        CFBundleDisplayName: Mac Disk Cleaner
+        LSApplicationCategoryType: public.app-category.utilities
+        NSHumanReadableCopyright: "© OpenStruct. MIT License."
+        NSAppleEventsUsageDescription: "Mac Disk Cleaner asks Finder to move items to the Trash and to empty the Trash."
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Folder
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: None
+            LSItemContentTypes: [public.folder]
+    postCompileScripts:
+      - name: Bundle the cleaner
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          dest="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/cleaner"
+          rm -rf "$dest"
+          mkdir -p "$dest/static"
+          cp "$SRCROOT/../diskclean.py" "$SRCROOT/../index.html" "$dest/"
+          cp "$SRCROOT/../static/MonaSans.woff2" "$SRCROOT/../static/OFL.txt" "$dest/static/"

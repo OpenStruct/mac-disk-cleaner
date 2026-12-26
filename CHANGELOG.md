@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.0 — 2026-12-26
+
+- **Mac app.** `Mac Disk Cleaner.app` runs the same cleaner in its own window: Dock icon, menus (Scan Folder… ⌘O, Scan Again ⌘R), drop a folder on the icon to scan it, and the cleaner stops when you quit. It can be given Full Disk Access by itself instead of your terminal. Download the DMG from the release. The command line keeps working as before.
+- **System Data.** Lists local Time Machine snapshots (deleted with `tmutil` after you confirm; macOS asks for your password if needed), iPhone and iPad backups with device name and date, leftover macOS installers, device software updates and opened Mail attachments.
+- **Apps you don't use.** Apps in Applications you haven't opened for 3 months, with size and last-opened date. They can only be moved to the Trash, never deleted outright, and apps protected by macOS are never offered.
+- **Leftovers from deleted apps.** App data and containers in your Library whose app (and every other app from the same developer) is gone.
+- **Forgotten downloads.** Installers older than two weeks and big files in Downloads untouched for 3 months.
+- **More developer caches.** Homebrew, Yarn, pnpm, Bun, Cargo, Maven, NuGet, CocoaPods, conda, uv, Playwright, Puppeteer, JetBrains, SwiftUI previews, simulator caches, watchOS/tvOS/visionOS DeviceSupport, Android emulators, nvm, rustup and Ollama.
+- **What changed.** Each scan is compared with the previous scan of the same folder, showing the folders that grew or shrank most. Sizes are kept in `~/Library/Application Support/Mac Disk Cleaner/history.json`; `--no-history` turns this off.
+- New options: `--port 0` picks a free port, `--no-history`.
+
 ## 1.0.0 — 2026-10-18
 
 First public release.

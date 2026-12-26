@@ -1,5 +1,6 @@
 """Run: python3 -m unittest -v test_diskclean   (uses a throwaway fake HOME)"""
 import os
+import plistlib
 import sys
 import tempfile
 import unittest
@@ -133,6 +134,173 @@ class RemoveTests(unittest.TestCase):
         os.chmod(os.path.join(b, "ro.bin"), 0o400)
         dc.delete_forever(b)
         self.assertFalse(os.path.exists(b))
+
+
+def make_app(base, name, bid):
+    os.makedirs(os.path.join(base, name, "Contents"), exist_ok=True)
+    with open(os.path.join(base, name, "Contents", "Info.plist"), "wb") as f:
+        plistlib.dump({"CFBundleIdentifier": bid, "CFBundleName": name[:-4]}, f)
+    return os.path.join(base, name)
+
+
+class Patch:
+    """Temporarily set module attributes on diskclean."""
+    def __init__(self, **kw):
+        self.kw, self.old = kw, {}
+
+    def __enter__(self):
+        for k, v in self.kw.items():
+            self.old[k] = getattr(dc, k)
+            setattr(dc, k, v)
+
+    def __exit__(self, *a):
+        for k, v in self.old.items():
+            setattr(dc, k, v)
+
+
+class AppTrashTests(unittest.TestCase):
+    def setUp(self):
+        self.apps = os.path.realpath(tempfile.mkdtemp(prefix="dc-apps-"))
+        self.app = make_app(self.apps, "Old Game.app", "com.example.oldgame")
+        self.me = make_app(self.apps, "Mac Disk Cleaner.app", dc.SELF_BUNDLE_ID)
+        os.makedirs(os.path.join(self.apps, "Folder/Inner.app/Contents"))
+        os.makedirs(os.path.join(self.apps, "NoPlist.app"))
+        os.symlink(self.app, os.path.join(self.apps, "Link.app"))
+
+    def test_apps_can_only_be_trashed(self):
+        with Patch(APP_DIRS=[self.apps]):
+            self.assertEqual(dc.is_deletable(self.app, "trash"), (True, ""))
+            self.assertFalse(dc.is_deletable(self.app, "delete")[0])
+            self.assertFalse(dc.is_deletable(self.app)[0])
+
+    def test_refuses_other_bundles(self):
+        with Patch(APP_DIRS=[self.apps]):
+            for p in [self.me, os.path.join(self.apps, "Folder/Inner.app"), os.path.join(self.apps, "NoPlist.app"),
+                      os.path.join(self.apps, "Link.app"), os.path.join(self.apps, "Folder"), self.app + "/Contents"]:
+                self.assertFalse(dc.is_deletable(p, "trash")[0], p)
+        self.assertFalse(dc.is_deletable(self.app, "trash")[0])   # not an Applications folder
+
+    def test_system_protected_app_refused(self):
+        if os.path.exists("/Applications/Safari.app"):
+            self.assertFalse(dc.is_deletable("/Applications/Safari.app", "trash")[0])
+
+    def test_unused_apps(self):
+        now = 1_800_000_000
+        recent = make_app(self.apps, "Daily.app", "com.example.daily")
+        never = make_app(self.apps, "Never.app", "com.example.never")
+        def meta(paths, names):
+            table = {self.app: "2026-01-01 10:00:00 +0000", recent: "2027-01-10 10:00:00 +0000"}
+            return [{"kMDItemLastUsedDate": table.get(p), "kMDItemPhysicalSize": "123456789"} for p in paths]
+        class NoTree:
+            def find(self, p):
+                return None, []
+        with Patch(APP_DIRS=[self.apps]):
+            found = {os.path.basename(a[0]): a for a in dc.unused_apps(NoTree(), now=now, meta=meta)}
+        self.assertEqual(set(found), {"Old Game.app"})   # recent and never-recorded apps are left alone
+        self.assertEqual(found["Old Game.app"][1], 123456789)
+        self.assertNotIn(os.path.basename(never), found)
+
+
+class LeftoverTests(unittest.TestCase):
+    def test_only_unrelated_vendors_are_listed(self):
+        lib = os.path.join(FAKE_HOME, "lefttest")
+        for d in ["Library/Containers/com.gone.thing", "Library/Containers/com.kept.app",
+                  "Library/Containers/com.apple.notes", "Library/Containers/net.vendor.helper",
+                  "Library/Application Support/org.gone.tool", "Library/Application Support/Plain Name",
+                  "Library/Containers/group.com.gone.shared"]:
+            mk(os.path.join(lib, d, "blob.bin"), 1_200_000)
+        scan = dc.Scan(lib)
+        scan.run()
+        orig_h = dc.H
+        with Patch(MIN_SUGGEST=1, H=lambda *p: os.path.join(lib, *p)):
+            found = {os.path.basename(p) for p, _, _ in dc.leftover_folders(scan, {"com.kept.app", "net.vendor.main"})}
+        self.assertEqual(found, {"com.gone.thing", "org.gone.tool"})
+        self.assertIs(dc.H, orig_h)
+
+
+class DownloadTests(unittest.TestCase):
+    def test_old_installers_and_forgotten_files(self):
+        now = 1_800_000_000
+        dl = os.path.join(FAKE_HOME, "Downloads")
+        files = {"old.dmg": now - 40 * dc.DAY, "fresh.pkg": now - 2 * dc.DAY, "movie.mov": now - 200 * dc.DAY,
+                 "recent.mov": now - 10 * dc.DAY, "sub/data.zip": now - 365 * dc.DAY}
+        for rel, t in files.items():
+            mk(os.path.join(dl, rel), 9000)
+            os.utime(os.path.join(dl, rel), (t, t))
+        used = {"recent.mov": now - 5 * dc.DAY}
+        def meta(paths, names):
+            out = []
+            for p in paths:
+                rel = os.path.relpath(p, dl)
+                fmt = lambda t: dc.datetime.fromtimestamp(t, dc.timezone.utc).strftime("%Y-%m-%d %H:%M:%S +0000")
+                out.append({"kMDItemDateAdded": fmt(files[rel]), "kMDItemLastUsedDate": fmt(used[rel]) if rel in used else None})
+            return out
+        with Patch(MIN_SUGGEST=1, BIG_DOWNLOAD=1):
+            found = {os.path.relpath(p, dl): (kind, detail) for p, _, kind, detail in dc.download_candidates(now=now, meta=meta)}
+        self.assertEqual(set(found), {"old.dmg", "movie.mov", "sub/data.zip"})
+        self.assertEqual(found["old.dmg"][0], "installer")
+        self.assertIn("never opened", found["movie.mov"][1])
+
+
+class HistoryTests(unittest.TestCase):
+    def test_compare_finds_most_specific_growth(self):
+        GB = 1_000_000_000
+        prev = {".": 100 * GB, "code": 50 * GB, "code/shop": 30 * GB, "code/shop/.next": 20 * GB, "old": 5 * GB}
+        cur = {".": 130 * GB, "code": 85 * GB, "code/shop": 65 * GB, "code/shop/.next": 55 * GB, "Movies": 2 * GB}
+        grew, shrank = dc.compare_sizes(prev, cur)
+        self.assertEqual([g["rel"] for g in grew], ["code/shop/.next", "Movies"])
+        self.assertTrue(grew[1]["new"])
+        self.assertEqual([(s["rel"], s["gone"]) for s in shrank], [("old", True)])
+
+    def test_deleted_folder_reported_as_itself(self):
+        GB = 1_000_000_000
+        prev = {".": 50 * GB, "rust": 10 * GB, "rust/target": 9 * GB, "rust/target/debug": 9 * GB, "rust/target/debug/deps": 8 * GB}
+        cur = {".": 41 * GB, "rust": 1 * GB}
+        grew, shrank = dc.compare_sizes(prev, cur)
+        self.assertEqual([s["rel"] for s in shrank], ["rust/target"])
+
+    def test_record_history_round_trip(self):
+        root = os.path.join(FAKE_HOME, "histroot")
+        mk(os.path.join(root, "a/blob.bin"), 2_000_000)
+        scan = dc.Scan(root); scan.run()
+        first = dc.record_history(scan, now=1000, min_size=1, min_delta=1_000_000)
+        self.assertTrue(first["first"])
+        mk(os.path.join(root, "a/blob2.bin"), 3_000_000)
+        scan = dc.Scan(root); scan.run()
+        second = dc.record_history(scan, now=2000, min_size=1, min_delta=1_000_000)
+        self.assertFalse(second["first"])
+        self.assertEqual(second["since"], 1000)
+        self.assertEqual([g["path"] for g in second["grew"]], [os.path.join(root, "a")])
+        self.assertEqual(oct(os.stat(dc.history_path()).st_mode & 0o777), "0o600")
+
+
+class SmallTests(unittest.TestCase):
+    def test_snapshot_dates_and_ago(self):
+        text = "Snapshot dates for disk /:\n2026-12-20-101500\n2026-12-21-111500\nrm -rf /\n"
+        self.assertEqual(dc.parse_snapshot_dates(text), ["2026-12-20-101500", "2026-12-21-111500"])
+        now = 1_800_000_000
+        self.assertEqual(dc.ago(now - 3 * dc.DAY, now), "3 days ago")
+        self.assertEqual(dc.ago(now - 50 * dc.DAY, now), "2 months ago")
+        self.assertEqual(dc.ago(now - 40 * dc.DAY, now), "40 days ago")
+        self.assertEqual(dc.ago(now - 800 * dc.DAY, now), "2 years ago")
+        self.assertEqual(dc.parse_md_date("(null)"), None)
+
+    def test_app_mode_exits_when_parent_goes(self):
+        import subprocess, urllib.request
+        p = subprocess.Popen([sys.executable, dc.__file__, "--app", "--port", "0", "--no-scan", "--no-history"],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=dict(os.environ, HOME=FAKE_HOME))
+        try:
+            line = p.stdout.readline().decode()
+            self.assertTrue(line.startswith("MDC_READY http://127.0.0.1:"), line)
+            html = urllib.request.urlopen(line.split()[1], timeout=5).read().decode()
+            self.assertIn("const APP = true", html)
+            p.stdin.close()
+            self.assertEqual(p.wait(timeout=5), 0)
+        finally:
+            if p.poll() is None:
+                p.kill()
+            p.stdout.close()
+
 
 
 if __name__ == "__main__":

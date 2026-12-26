@@ -32,11 +32,11 @@
   "name": "Mac Disk Cleaner",
   "description": "Free, open-source disk space analyzer and cleaner for macOS. Finds build caches, Xcode data, package caches and large files, and deletes them safely.",
   "applicationCategory": "UtilitiesApplication",
-  "operatingSystem": "macOS 12 or later",
-  "softwareVersion": "1.0.0",
+  "operatingSystem": "macOS 13 or later (app), macOS 12 or later (command line)",
+  "softwareVersion": "1.1.0",
   "license": "https://opensource.org/licenses/MIT",
   "url": "https://openstruct.github.io/mac-disk-cleaner/",
-  "downloadUrl": "https://github.com/OpenStruct/mac-disk-cleaner/releases/latest",
+  "downloadUrl": "https://github.com/OpenStruct/mac-disk-cleaner/releases/latest/download/Mac-Disk-Cleaner.dmg",
   "codeRepository": "https://github.com/OpenStruct/mac-disk-cleaner",
   "screenshot": "https://openstruct.github.io/mac-disk-cleaner/screenshot-cleanup.png",
   "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
@@ -123,6 +123,11 @@
   .btn { display: inline-flex; align-items: center; padding: 0 20px; min-height: 50px; border-radius: 12px; font-weight: 650; text-decoration: none;
          border: 1px solid var(--line); background: var(--surface); }
   .btn:hover { border-color: var(--ink-faint); }
+  .btn.dl { gap: 12px; background: var(--cache); border-color: var(--cache); color: #fff; padding: 0 22px 0 10px; }
+  .btn.dl img { width: 36px; height: 36px; }
+  .btn.dl small { display: block; font-weight: 500; font-size: 12px; opacity: .85; }
+  .btn.dl:hover { filter: brightness(1.06); }
+  .or { align-self: center; color: var(--ink-faint); font-size: 14px; }
   .fine { font-size: 14px; color: var(--ink-faint); margin-top: 14px; max-width: 72ch; }
   .fine code { font: 13px var(--mono); color: var(--ink-soft); overflow-wrap: anywhere; }
 
@@ -217,12 +222,13 @@
 
   <header>
     <h1>Your Mac says Documents uses 403&nbsp;GB. Here's where it went.</h1>
-    <p class="lede">Mac Disk Cleaner is a free, open-source app that maps every folder on your MacBook, finds the hidden caches and build leftovers eating your storage, and deletes them safely. No account, no subscription, nothing leaves your Mac.</p>
+    <p class="lede">Mac Disk Cleaner is a free, open-source app that maps every folder on your MacBook, finds the hidden caches, apps you no longer use, forgotten downloads and leftover app data eating your storage, and deletes them safely. No account, no subscription, nothing leaves your Mac.</p>
     <div class="cta">
+      <a class="btn dl" href="https://github.com/OpenStruct/mac-disk-cleaner/releases/latest/download/Mac-Disk-Cleaner.dmg"><img src="app-icon-512.png" alt="" width="36" height="36"><span>Download for Mac<small>v1.1.0 · Apple silicon &amp; Intel · free</small></span></a>
+      <span class="or">or in Terminal</span>
       <div class="cmd"><code><span class="p">$</span>brew install openstruct/tap/mac-disk-cleaner &amp;&amp; mac-disk-cleaner</code><button class="copy" data-copy="brew install openstruct/tap/mac-disk-cleaner && mac-disk-cleaner">Copy</button></div>
-      <a class="btn" href="https://github.com/OpenStruct/mac-disk-cleaner/releases/latest">Download v1.0.0</a>
     </div>
-    <p class="fine">Paste into Terminal. No Homebrew? <code>git clone https://github.com/OpenStruct/mac-disk-cleaner.git &amp;&amp; python3 mac-disk-cleaner/diskclean.py</code> works too. macOS 12 or later, Intel or Apple silicon. MIT licensed.</p>
+    <p class="fine">The app needs macOS 13 or later; open the DMG and drag it to Applications. The command line version runs on macOS 12 or later, and without Homebrew too: <code>git clone https://github.com/OpenStruct/mac-disk-cleaner.git &amp;&amp; python3 mac-disk-cleaner/diskclean.py</code>. Both use the <code>python3</code> from Apple's Command Line Tools. MIT licensed.</p>
 
     <div class="map-wrap">
       <div class="map-head"><span>Based on a real scan of a developer's home folder</span><b class="num">635 GB</b></div>
@@ -253,6 +259,10 @@
       <div class="find"><h3>Xcode</h3><p>DerivedData and iOS DeviceSupport (often 50 GB+), plus Archives and Simulators flagged for a quick check.</p><span class="tag safe">safe</span></div>
       <div class="find"><h3>Package caches</h3><p>npm, Gradle, Go, pip, pub, and app caches in <code>~/Library/Caches</code>, re-downloaded only when needed.</p><span class="tag safe">safe</span></div>
       <div class="find"><h3>Docker</h3><p>Images, containers and volumes inside <code>Docker.raw</code>. You get the right <code>docker system prune</code> command instead of a broken install.</p><span class="tag cmd2">command</span></div>
+      <div class="find"><h3>Hidden System Data</h3><p>Time Machine local snapshots, old iPhone and iPad backups, leftover macOS installers and device updates: the space macOS files under “System Data”.</p><span class="tag check">new · check first</span></div>
+      <div class="find"><h3>Apps you don't use</h3><p>Apps you haven't opened in three months, with their size and when you last used them. Moved to the Trash, never deleted outright.</p><span class="tag check">new · check first</span></div>
+      <div class="find"><h3>Leftovers &amp; old downloads</h3><p>Data left behind by apps you already deleted, plus installers and big files sitting in Downloads for months.</p><span class="tag check">new · check first</span></div>
+      <div class="find"><h3>More developer caches</h3><p>Homebrew, Yarn, pnpm, Bun, Cargo, Maven, CocoaPods, conda, uv, Playwright, JetBrains, Android emulators, nvm and rustup.</p><span class="tag safe">new · safe</span></div>
       <div class="find"><h3>Things you chose to keep</h3><p>LM Studio and Hugging Face models, Android system images, Python venvs, old agent worktrees, the biggest videos in Downloads.</p><span class="tag check">check first</span></div>
     </div>
   </section>
@@ -261,8 +271,10 @@
     <h2 id="see">See it, then clear it</h2>
     <p class="intro">Everything is listed with its full path and size before anything is removed. Move it to the Trash if you're unsure, or delete caches permanently to get the space back immediately.</p>
     <div class="shots">
-      <figure><img src="screenshot-cleanup.png" width="1600" height="1075" loading="lazy" alt="Clean up tab listing a 42 GB Next.js cache, 12 GB Xcode DerivedData and other safe items"><figcaption><b>Clean up.</b> One click selects every safe item; the total updates as you go.</figcaption></figure>
+      <figure><img src="screenshot-cleanup.png" width="1440" height="967" loading="lazy" alt="Clean up tab listing a 42 GB Next.js cache, 12 GB Xcode DerivedData and other safe items"><figcaption><b>Clean up.</b> One click selects every safe item; the total updates as you go.</figcaption></figure>
       <figure><img src="screenshot-explore.png" width="1600" height="1075" loading="lazy" alt="Explore tab showing a treemap of folders sized by disk usage"><figcaption><b>Explore.</b> A treemap of any folder. Click a tile to drill in until you find the culprit.</figcaption></figure>
+      <figure><img src="screenshot-changes.png" width="1440" height="967" loading="lazy" alt="What changed tab: 16 GB more used since the last scan, mostly a Next.js cache that grew 12 GB"><figcaption><b>What changed.</b> Each scan is compared with the last one, so you see which folder grew by 12 GB this week.</figcaption></figure>
+      <figure><img src="screenshot-sections.png" width="1440" height="967" loading="lazy" alt="Leftover app data and forgotten downloads listed with their size and when they were last opened"><figcaption><b>Leftovers and old downloads.</b> Data from deleted apps and installers you already used, each with when it was last opened.</figcaption></figure>
     </div>
   </section>
 
@@ -286,24 +298,29 @@
       <details><summary>What's the best free Mac cleaner?</summary>
         <p>Pick one that shows you the exact folder and size before deleting, explains why each item is safe, and doesn't ask for a subscription. Mac Disk Cleaner is free and open source, runs entirely on your Mac, and never removes anything you haven't seen listed.</p></details>
       <details><summary>Can it clean “System Data” on my MacBook?</summary>
-        <p>A lot of what macOS calls System Data lives in your Library folder: caches, Xcode device support, simulators and Docker's disk image. Mac Disk Cleaner finds all of those. It doesn't touch system files outside your home folder or local Time Machine snapshots.</p></details>
+        <p>Yes, most of it. A lot of what macOS calls System Data lives in your Library folder: caches, Xcode device support, simulators and Docker's disk image. Mac Disk Cleaner also lists local Time Machine snapshots (deleted with Apple's own <code>tmutil</code>, after you confirm), old iPhone and iPad backups, and leftover macOS installers. It never touches system files.</p></details>
+      <details><summary>Should I use the app or the command line?</summary>
+        <p>Either; they are the same cleaner. The app opens in its own window, stops when you quit, and can be given Full Disk Access by itself. The command line version opens in your browser and suits people who live in Terminal.</p></details>
+      <details><summary>macOS says it can't verify the developer. What do I do?</summary>
+        <p>The app isn't notarized by Apple yet. The first time, open System Settings → Privacy &amp; Security and click <b>Open Anyway</b> next to Mac Disk Cleaner. You only do this once.</p></details>
       <details><summary>I moved things to the Trash but have no more space. Why?</summary>
         <p>Items in the Trash still use disk space until it's emptied. Use “Delete permanently” for caches, or the Empty Trash button in the app.</p></details>
       <details><summary>Does it work on Apple silicon MacBook Air and MacBook Pro?</summary>
-        <p>Yes, on any Mac with macOS 12 or later, Intel or Apple silicon. It uses the <code>python3</code> that comes with macOS; the first run may offer to install Apple's Command Line Tools.</p></details>
+        <p>Yes, Intel or Apple silicon. The app needs macOS 13 or later, the command line version macOS 12 or later. Both use the <code>python3</code> from Apple's Command Line Tools; if they're missing, the app offers to install them.</p></details>
     </div>
   </section>
 
   <section class="end" aria-labelledby="start">
     <h2 id="start">Find your missing gigabytes in a few minutes</h2>
     <div class="cta">
+      <a class="btn dl" href="https://github.com/OpenStruct/mac-disk-cleaner/releases/latest/download/Mac-Disk-Cleaner.dmg"><img src="app-icon-512.png" alt="" width="36" height="36"><span>Download for Mac<small>v1.1.0 · free and open source</small></span></a>
       <div class="cmd"><code><span class="p">$</span>brew install openstruct/tap/mac-disk-cleaner &amp;&amp; mac-disk-cleaner</code><button class="copy" data-copy="brew install openstruct/tap/mac-disk-cleaner && mac-disk-cleaner">Copy</button></div>
       <a class="btn" href="https://github.com/OpenStruct/mac-disk-cleaner">Star on GitHub</a>
     </div>
   </section>
 
   <footer>
-    <span>Mac Disk Cleaner 1.0.0 · MIT License · made by <a href="https://github.com/OpenStruct">OpenStruct</a></span>
+    <span>Mac Disk Cleaner 1.1.0 · MIT License · made by <a href="https://github.com/OpenStruct">OpenStruct</a></span>
     <span><a href="https://github.com/OpenStruct/mac-disk-cleaner/issues">Report an issue</a> · <a href="https://github.com/OpenStruct/mac-disk-cleaner/blob/main/CHANGELOG.md">Changelog</a></span>
   </footer>
 </div>
