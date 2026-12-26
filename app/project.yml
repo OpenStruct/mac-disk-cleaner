@@ -39,6 +39,8 @@ targets:
       path: MacDiskCleaner/Info.plist
       properties:
         CFBundleDisplayName: Mac Disk Cleaner
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSApplicationCategoryType: public.app-category.utilities
         NSHumanReadableCopyright: "© OpenStruct. MIT License."
         NSAppleEventsUsageDescription: "Mac Disk Cleaner asks Finder to move items to the Trash and to empty the Trash."

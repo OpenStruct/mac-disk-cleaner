@@ -91,6 +91,8 @@ jobs:
           bin="$APP/Contents/MacOS/Mac Disk Cleaner"
           archs=$(lipo -archs "$bin"); echo "archs: $archs"
           case "$archs" in *arm64*x86_64*|*x86_64*arm64*) ;; *) echo "::error::app is not universal ($archs)"; exit 1;; esac
+          shown=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$APP/Contents/Info.plist")
+          [ "$shown" = "$VERSION" ] || { echo "::error::app says version $shown, expected $VERSION"; exit 1; }
           cmp diskclean.py "$APP/Contents/Resources/cleaner/diskclean.py"
           cmp index.html "$APP/Contents/Resources/cleaner/index.html"
           test -f "$APP/Contents/Resources/cleaner/static/MonaSans.woff2"
