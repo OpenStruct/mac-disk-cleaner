@@ -380,6 +380,15 @@ class WorktreeTests(unittest.TestCase):
         marker = os.path.join(FAKE_HOME, "pwned")
         evil = os.path.join(self.base, "evil")
         self.git_("worktree", "add", "-q", "-b", "evil", evil)
+        cases = [("core.fsmonitor", f"touch {marker}; false"), ("filter.x.clean", f"touch {marker}"),
+                 ("gpg.program", f"/bin/sh -c 'touch {marker}'"), ("log.showsignature", "true"),
+                 ("extensions.partialclone", "origin"), ("some.unknown", "x")]
+        for key, value in cases:
+            self.git_("config", key, value)
+            try:
+                self.assertTrue(dc.worktree_state(evil)["unsafe"], key)
+            finally:
+                self.git_("config", "--unset", key)
         self.git_("config", "core.fsmonitor", f"touch {marker}; false")
         self.git_("config", "filter.x.clean", f"touch {marker}")
         try:
@@ -403,6 +412,30 @@ class WorktreeTests(unittest.TestCase):
         with open(os.path.join(fake, ".git"), "w") as f:
             f.write(f"gitdir: {gd}\n")
         self.assertIsNone(dc.worktree_state(fake))
+
+    def test_detached_worktree_with_unique_commits_is_protected(self):
+        import subprocess
+        dw = os.path.join(self.base, "detached")
+        self.git_("worktree", "add", "-q", "--detach", dw)
+        st = dc.worktree_state(dw)
+        self.assertTrue(st["detached"] and st["kept"])           # same commit as main: safe
+        mk(os.path.join(dw, "new.txt"), 10)
+        subprocess.run(["git", "-c", "user.email=t@example.com", "-c", "user.name=t", "add", "."], cwd=dw, check=True)
+        subprocess.run(["git", "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "only here"], cwd=dw, check=True)
+        st = dc.worktree_state(dw)
+        self.assertFalse(st["kept"])
+        self.assertEqual(dc.worktree_item(dw, 5)["action"], "info")
+        with self.assertRaises(OSError):
+            dc.remove_worktree(dw)
+        self.assertTrue(os.path.exists(dw))
+
+    def test_tampered_commondir_is_refused(self):
+        tw = os.path.join(self.base, "tampered")
+        self.git_("worktree", "add", "-q", "-b", "tampered", tw)
+        gd = os.path.join(self.repo, ".git/worktrees/tampered")
+        with open(os.path.join(gd, "commondir"), "w") as f:
+            f.write("../../../elsewhere\n")
+        self.assertIsNone(dc.worktree_state(tw))
 
 
 

@@ -622,38 +622,74 @@ def worktree_gitdir(path):
     return gd if os.path.basename(os.path.dirname(gd)) == "worktrees" else None
 
 
-# A scanned repository is untrusted: its config could make git run programs (fsmonitor, hooks,
-# filter drivers). These overrides apply to every git call; repos that define filters are refused.
+# A scanned repository is untrusted: its own config could make git run programs (fsmonitor, hooks,
+# filters, gpg, lazy fetches…). So git only runs in a worktree whose repository config consists
+# solely of settings known to be harmless (an allowlist), with risky features also switched off on
+# every call. Anything else is listed for the user to handle, and git is never run in it.
 SAFE_GIT = ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.untrackedCache=false",
-            "-c", "protocol.allow=never", "-c", "submodule.recurse=false"]
+            "-c", "protocol.allow=never", "-c", "submodule.recurse=false", "-c", "log.showSignature=false",
+            "-c", "core.sshCommand=false", "-c", "credential.helper="]
+
+SAFE_CONFIG_KEYS = {
+    "core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates", "core.ignorecase",
+    "core.precomposeunicode", "core.symlinks", "core.autocrlf", "core.eol", "core.safecrlf", "core.quotepath",
+    "extensions.worktreeconfig", "extensions.objectformat", "init.defaultbranch", "pull.rebase", "pull.ff",
+    "push.autosetupremote", "push.default", "fetch.prune", "user.name", "user.email", "advice.detachedhead",
+    "gc.auto", "rerere.enabled", "lfs.repositoryformatversion",
+    "core.hookspath",   # husky sets it; every call forces hooksPath=/dev/null, which wins
+}
+SAFE_CONFIG_PATTERNS = [re.compile(p) for p in [
+    r"^remote\.[^\s]+\.(url|pushurl|fetch|tagopt|prune|mirror|skipdefaultupdate)$",
+    r"^branch\.[^\s]+\.(remote|merge|rebase|pushremote|description|vscode-merge-base|github-pr-owner-number)$",
+    r"^submodule\.[^\s]+\.(url|active|branch)$",
+]]
 
 
-def git(args, timeout=60):
+def git(args, timeout=60, repo=None):
+    """Run git with a fixed environment. repo: (git_dir, common_dir, work_tree) to pin git to the
+    exact folders that were checked, instead of letting it rediscover them."""
     env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": HOME, "GIT_TERMINAL_PROMPT": "0",
-           "GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0"}
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0", "GIT_ALLOW_PROTOCOL": "none",
+           "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1"}
+    if repo:
+        env.update(GIT_DIR=repo[0], GIT_COMMON_DIR=repo[1], GIT_WORK_TREE=repo[2])
     try:
-        r = subprocess.run(SAFE_GIT + args, capture_output=True, text=True, timeout=timeout, env=env)
+        r = subprocess.run(SAFE_GIT + args, capture_output=True, text=True, timeout=timeout, env=env,
+                           cwd=repo[2] if repo else None)
     except (OSError, subprocess.SubprocessError) as e:
         return 1, "", str(e)
     return r.returncode, r.stdout, r.stderr
 
 
-def repo_config_unsafe(common, gd):
-    """True if the repository's own config defines anything that makes git run a program.
+def repo_config_safe(common, gd):
+    """True only if every setting in the repository's own config files is on the allowlist.
 
-    Only reads the config files (git config --file never executes anything)."""
+    git config --file only parses the file; it never runs anything it finds."""
     for cfg in (os.path.join(common, "config"), os.path.join(gd, "config.worktree")):
         if not os.path.exists(cfg):
             continue
         code, out, _ = git(["config", "--file", cfg, "--no-includes", "--name-only", "--list"])
         if code != 0:
-            return True
+            return False
         for name in out.lower().splitlines():
-            if name.startswith(("filter.", "include.", "includeif.", "diff.", "merge.")) or name in (
-                    "core.fsmonitor", "core.hookspath", "core.sshcommand", "core.askpass", "core.editor",
-                    "core.pager", "gpg.program", "credential.helper") or name.startswith("credential."):
-                return True
-    return False
+            if name not in SAFE_CONFIG_KEYS and not any(p.match(name) for p in SAFE_CONFIG_PATTERNS):
+                return False
+    return True
+
+
+def read_small(path, limit=4096):
+    """A small text file's content without trailing newline, or None if missing, too big or not UTF-8."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(limit + 1)
+    except OSError:
+        return None
+    if len(data) > limit or b"\0" in data:
+        return None
+    try:
+        return data.decode("utf-8").rstrip("\r\n")
+    except UnicodeDecodeError:
+        return None
 
 
 def worktree_state(path):
@@ -663,28 +699,32 @@ def worktree_state(path):
         return None
     if not os.path.isdir(gd):
         return {"stale": True}
+    gd = os.path.realpath(gd)
     # A genuine linked worktree is known to its repository: <gitdir>/gitdir points back here.
-    try:
-        with open(os.path.join(gd, "gitdir")) as f:
-            back = os.path.normpath(f.read(4096).strip())
-    except (OSError, UnicodeDecodeError):
+    back = read_small(os.path.join(gd, "gitdir"))
+    if back is None or os.path.realpath(back) != os.path.realpath(os.path.join(path, ".git")):
         return None
-    if os.path.realpath(back) != os.path.realpath(os.path.join(path, ".git")):
+    common = os.path.dirname(os.path.dirname(gd))           # <repo>/.git, from …/.git/worktrees/<name>
+    cd = read_small(os.path.join(gd, "commondir"))
+    if cd is None or os.path.realpath(os.path.join(gd, cd)) != common:
         return None
-    try:
-        with open(os.path.join(gd, "commondir")) as f:
-            common = os.path.normpath(os.path.join(gd, f.read(4096).strip()))
-    except (OSError, UnicodeDecodeError):
-        common = os.path.dirname(os.path.dirname(gd))      # <repo>/.git
-    if repo_config_unsafe(common, gd):
-        return {"stale": False, "unsafe": True, "common": common, "repo": os.path.dirname(common),
-                "branch": "?", "changes": None, "locked": False, "last": None}
-    code, branch, _ = git(["-C", path, "rev-parse", "--abbrev-ref", "HEAD"])
-    code2, status, err = git(["-C", path, "status", "--porcelain", "--ignore-submodules=all"], 120)
-    _, last, _ = git(["-C", path, "log", "-1", "--format=%ct"])
-    return {"stale": False, "unsafe": False, "common": common, "repo": os.path.dirname(common) if os.path.basename(common) == ".git" else common,
-            "branch": branch.strip() if code == 0 else "?", "changes": len(status.splitlines()) if code2 == 0 else None,
-            "locked": os.path.exists(os.path.join(gd, "locked")), "last": int(last.strip()) if last.strip().isdigit() else None}
+    base = {"stale": False, "common": common, "repo": os.path.dirname(common) if os.path.basename(common) == ".git" else common,
+            "branch": "?", "changes": None, "locked": os.path.exists(os.path.join(gd, "locked")), "last": None}
+    if not repo_config_safe(common, gd):
+        return dict(base, unsafe=True)
+    pin = (gd, common, os.path.realpath(path))
+    code, branch, _ = git(["rev-parse", "--abbrev-ref", "HEAD"], repo=pin)
+    code2, status, _ = git(["status", "--porcelain", "--ignore-submodules=all"], 120, repo=pin)
+    _, last, _ = git(["log", "-1", "--no-show-signature", "--format=%ct"], repo=pin)
+    branch = branch.strip() if code == 0 else "?"
+    kept = True
+    if branch == "HEAD":     # detached: only safe if some branch or tag also has this commit
+        code3, refs, _ = git(["for-each-ref", "--contains", "HEAD", "--count=1", "--format=%(refname)",
+                              "refs/heads", "refs/remotes", "refs/tags"], repo=pin)
+        kept = code3 == 0 and bool(refs.strip())
+    return dict(base, unsafe=False, pin=pin, branch=branch, detached=branch == "HEAD", kept=kept,
+                changes=len(status.splitlines()) if code2 == 0 else None,
+                last=int(last.strip()) if last.strip().isdigit() else None)
 
 
 def remove_worktree(path):
@@ -693,17 +733,20 @@ def remove_worktree(path):
     if not st or st["stale"]:
         raise OSError("not a git worktree any more")
     if st.get("unsafe"):
-        raise OSError("this repository's git config runs programs, so the cleaner won't run git in it")
+        raise OSError("this repository's git config has settings the cleaner doesn't run git with")
     if st["changes"] is None:
         raise OSError("couldn't check this worktree for uncommitted changes")
     if st["changes"]:
         raise OSError("this worktree has uncommitted changes")
+    if not st.get("kept", True):
+        raise OSError("this worktree has commits that are on no branch")
     if st["locked"]:
         raise OSError("this worktree is locked; unlock it with `git worktree unlock` first")
-    code, _, err = git(["--git-dir", st["common"], "worktree", "remove", path], 600)
+    main = (st["common"], st["common"], st["repo"])
+    code, _, err = git(["worktree", "remove", st["pin"][2]], 600, repo=main)
     if code != 0:
         raise OSError(err.strip().replace("fatal: ", "") or "git refused to remove the worktree")
-    git(["--git-dir", st["common"], "worktree", "prune"])
+    git(["worktree", "prune"], repo=main)
 
 
 def worktree_item(path, size):
@@ -718,14 +761,18 @@ def worktree_item(path, size):
                         "Look inside before deleting: anything not pushed elsewhere is only here.")
     repo = os.path.basename(st["repo"])
     when = f", last commit {ago(st['last'])}" if st["last"] else ""
-    detail = f"Branch {st['branch']} of {repo}{when}."
+    detail = (f"Detached checkout of {repo}{when}." if st.get("detached") else f"Branch {st['branch']} of {repo}{when}.")
     if st.get("unsafe"):
         return dict(title=f"Worktree: {name}", safety="caution", action="info", detail=f"Worktree of {repo}.",
-                    why="Its repository's git config can run programs (filters, hooks or similar), so the cleaner "
-                        "doesn't run git here. Check it yourself and remove it with `git worktree remove`.")
+                    why="Its repository's git config has settings that can make git run programs (or ones the cleaner "
+                        "doesn't know), so the cleaner doesn't run git here. Check it and remove it with `git worktree remove`.")
     if st["locked"]:
         return dict(title=f"Worktree: {name}", safety="caution", action="info", detail=detail + " Locked.",
                     why="Locked with `git worktree lock`, usually because a tool is still using it. Unlock it first.")
+    if not st.get("kept", True):
+        return dict(title=f"Worktree: {name}", safety="caution", action="info", detail=detail + " Its commit is on no branch.",
+                    why="This checkout has commits that no branch or tag contains; removing it would lose them. "
+                        "Create a branch for them first (`git branch <name>` inside it).")
     if st["changes"] is None:
         return dict(title=f"Worktree: {name}", safety="caution", action="info", detail=detail,
                     why="Couldn't check it for uncommitted changes, so it isn't offered for removal.")
@@ -735,7 +782,8 @@ def worktree_item(path, size):
                     detail=detail + f" {n} uncommitted change{'s' if n != 1 else ''}.",
                     why="Has work that isn't committed. Commit or stash it in the worktree, then scan again to remove it here.")
     return dict(title=f"Worktree: {name}", safety="safe", action="run", runId="worktree", detail=detail + " Nothing uncommitted.",
-                why="Removed with `git worktree remove`: the checkout goes, the branch and its commits stay in the repository. "
+                why=("Removed with `git worktree remove`: the checkout goes, its commit stays in the repository. " if st.get("detached") else
+                     "Removed with `git worktree remove`: the checkout goes, the branch and its commits stay in the repository. ") +
                     "Files git ignores (build output, node_modules, .env) are deleted with it.")
 
 
